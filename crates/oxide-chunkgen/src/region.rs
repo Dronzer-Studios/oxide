@@ -18,8 +18,52 @@ use crate::fill::local_index;
 /// One block write a decoration made, in world coordinates.
 pub type BlockWrite = (BlockPos, BlockState);
 
-/// The writes landing in one chunk, each with its state's fact bits.
-pub(crate) type Bucket = Vec<(BlockPos, BlockState, u32)>;
+/// Every write one chunk's features made, split by the chunk it lands in. Thousands of these are
+/// kept and a chunk has thousands of writes in a few dozen states, so each state is held once.
+#[derive(Debug, Default)]
+pub(crate) struct SplitWrites {
+    /// The distinct states written, with their fact bits.
+    pub states: Vec<(BlockState, u32)>,
+    /// Per chunk of the window (row-major from the north-west), in first-write order.
+    pub buckets: [Box<[PackedWrite]>; 9],
+}
+
+/// A write inside a known chunk: the block's place in it and an index into
+/// [`SplitWrites::states`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PackedWrite {
+    /// `y` above the world's floor, then 4 bits of `z` and 4 of `x`.
+    column_and_height: u32,
+    pub state: u16,
+}
+
+impl PackedWrite {
+    fn new(pos: BlockPos, min_y: i32, state: u16) -> Self {
+        let height = (pos.y - min_y) as u32;
+        Self {
+            column_and_height: height << 8 | ((pos.z & 15) << 4 | (pos.x & 15)) as u32,
+            state,
+        }
+    }
+
+    /// The section it is in, counted from the world's floor, and its slot there.
+    pub fn section_and_slot(self) -> (usize, usize) {
+        let at = self.column_and_height as usize;
+        (
+            at >> 12,
+            local_index(at & 15, (at >> 8) & 15, (at >> 4) & 15),
+        )
+    }
+
+    pub fn pos(self, chunk: ChunkPos, min_y: i32) -> BlockPos {
+        let at = self.column_and_height as i32;
+        BlockPos::new(
+            chunk.min_block_x() + (at & 15),
+            min_y + (at >> 8),
+            chunk.min_block_z() + ((at >> 4) & 15),
+        )
+    }
+}
 
 /// A block entity a feature filled in, as the block-entity SNBT vanilla would save
 /// (`id`, `x`, `y`, `z` and the type's own fields).
@@ -419,16 +463,36 @@ impl<'a> DecorationRegion<'a> {
     }
 
     /// The writes split by the chunk they land in (`[chunk index]`, row-major from the
-    /// north-west as [`Self::new`] takes the chunks), each in first-write order with its state's
-    /// fact bits, and everything else the features left.
-    pub(crate) fn into_buckets(mut self) -> ([Bucket; 9], ChunkExtras) {
-        let mut buckets: [Bucket; 9] = Default::default();
-        for write in std::mem::take(&mut self.writes) {
-            if let Some(index) = self.chunk_index(write.0.x, write.0.z) {
-                buckets[index].push(write);
+    /// north-west as [`Self::new`] takes the chunks), each in first-write order, and everything
+    /// else the features left.
+    pub(crate) fn into_buckets(mut self) -> (SplitWrites, ChunkExtras) {
+        let mut states: Vec<(BlockState, u32)> = Vec::new();
+        let mut numbers: FastHashMap<BlockState, u16> = FastHashMap::default();
+        let mut last = 0u16;
+        let mut buckets: [Vec<PackedWrite>; 9] = Default::default();
+        for (pos, state, bits) in std::mem::take(&mut self.writes) {
+            let Some(index) = self.chunk_index(pos.x, pos.z) else {
+                continue;
+            };
+            // Features write runs of one state; comparing is cheaper than hashing.
+            if states.get(last as usize).is_none_or(|(s, _)| *s != state) {
+                last = match numbers.get(&state) {
+                    Some(&number) => number,
+                    None => {
+                        let number = u16::try_from(states.len()).expect("under 65536 states");
+                        states.push((state.clone(), bits));
+                        numbers.insert(state, number);
+                        number
+                    }
+                };
             }
+            buckets[index].push(PackedWrite::new(pos, self.min_y, last));
         }
-        (buckets, self.extras)
+        let writes = SplitWrites {
+            states,
+            buckets: buckets.map(Vec::into_boxed_slice),
+        };
+        (writes, self.extras)
     }
 
     /// [`Self::into_writes`] and everything else the features left, in the order they left it.

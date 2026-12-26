@@ -90,8 +90,9 @@ struct Decoration {
 const TERRAIN_CACHE_CHUNKS: usize = 256;
 /// Packed undecorated terrain kept behind that.
 const PACKED_TERRAIN_BYTES: usize = 512 << 20;
-/// Per-chunk decoration write lists kept. Small next to terrain.
-const WRITE_CACHE_CHUNKS: usize = 1024;
+/// Per-chunk decoration write lists kept, some tens of kilobytes each. The fronts of 14 players
+/// overflow 1024, and every chunk was then decorated 2.3 times instead of 1.5.
+const WRITE_CACHE_CHUNKS: usize = 8192;
 
 /// Append-only string interner behind the u16 indices crossing the FFI boundary.
 #[derive(Default)]

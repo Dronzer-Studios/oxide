@@ -37,7 +37,7 @@ use oxide_datapack::{BlockFact, BlockFacts};
 use crate::deco_stats::{self, MemoStats, Stopwatch};
 use crate::decorator::block_entity;
 use crate::fill::local_index;
-use crate::region::{height_fact, BlockEntityData, Bucket, ChunkExtras, DecorationRegion};
+use crate::region::{height_fact, BlockEntityData, ChunkExtras, DecorationRegion, SplitWrites};
 
 /// Runs one chunk's features. The region's centre is the chunk being decorated.
 pub trait Decorator: Sync {
@@ -213,8 +213,8 @@ pub struct DecorationCache {
 /// One chunk's features' output: block writes and the extras that came with them.
 ///
 /// The writes are split by the chunk they land in (index `(dz + 1) * 3 + (dx + 1)` from the
-/// source chunk), each in first-write order with its state's fact bits.
-type SourceOutput = ([Bucket; 9], ChunkExtras);
+/// source chunk), each in first-write order.
+type SourceOutput = (SplitWrites, ChunkExtras);
 
 impl DecorationCache {
     /// `terrain_chunks` unpacked chunks are kept ready to read: finishing one chunk touches the
@@ -353,21 +353,23 @@ pub fn decorated_chunk_with_extras(
     let mut entity_writes: Vec<(usize, BlockPos, &BlockState)> = Vec::new();
     let mut sequence = 0;
     for (output, bucket) in &sources {
-        for (at, state, bits) in output.0[*bucket].iter() {
-            if !inside(at) {
-                continue;
-            }
-            let Some(section) = chunk.sections.get_mut(((at.y - chunk.min_y) >> 4) as usize) else {
+        let states = &output.0.states;
+        // Each state's index in each section's palette, looked up at its first write there: the
+        // palette gains states in write order, as it would looking them up every time.
+        let mut entries = vec![u32::MAX; chunk.sections.len() * states.len()];
+        for write in output.0.buckets[*bucket].iter() {
+            let (section_index, slot) = write.section_and_slot();
+            let Some(section) = chunk.sections.get_mut(section_index) else {
                 continue;
             };
-            let slot = local_index(
-                (at.x & 15) as usize,
-                ((at.y - chunk.min_y) & 15) as usize,
-                (at.z & 15) as usize,
-            );
-            section.block_states.set_cloned(slot, state);
+            let (state, bits) = &states[write.state as usize];
+            let entry = &mut entries[section_index * states.len() + write.state as usize];
+            if *entry == u32::MAX {
+                *entry = section.block_states.index_of_or_insert(state.clone());
+            }
+            section.block_states.set_index(slot, *entry);
             if bits & BlockFact::BlockEntity as u32 != 0 {
-                entity_writes.push((sequence, *at, state));
+                entity_writes.push((sequence, write.pos(pos, chunk.min_y), state));
             }
             sequence += 1;
         }
