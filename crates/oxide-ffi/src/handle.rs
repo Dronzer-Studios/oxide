@@ -414,6 +414,9 @@ impl OxideGenerator {
         out_biomes: &mut [u16],
     ) -> Result<()> {
         let pos = ChunkPos::new(chunk_x, chunk_z);
+        #[cfg(feature = "live-stats")]
+        let (chunk, extras) = crate::live_stats::measured(|| self.chunk_data(chunk_x, chunk_z));
+        #[cfg(not(feature = "live-stats"))]
         let (chunk, extras) = self.chunk_data(chunk_x, chunk_z);
         LAST_EXTRAS.with(|slot| *slot.borrow_mut() = Some((self.id, pos, extras_text(&extras))));
         self.write_out(&chunk, out_blocks, out_biomes)
