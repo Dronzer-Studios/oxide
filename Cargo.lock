@@ -912,6 +912,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxide-light"
+version = "0.1.0"
+dependencies = [
+ "ahash",
+ "anyhow",
+ "fastnbt",
+ "oxide-anvil",
+ "oxide-core",
+ "serde",
+]
+
+[[package]]
 name = "oxide-noise"
 version = "0.1.0"
 dependencies = [
