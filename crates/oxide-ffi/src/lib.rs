@@ -13,6 +13,8 @@
 //! inherits.
 
 mod handle;
+#[cfg(feature = "live-stats")]
+mod live_stats;
 pub mod pack;
 mod pacside_ffi;
 
