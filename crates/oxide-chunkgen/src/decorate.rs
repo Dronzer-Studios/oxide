@@ -26,6 +26,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use oxide_core::{
@@ -98,7 +99,13 @@ struct Memo<V> {
 }
 
 /// One memoised value: filled once, by whichever thread asked first.
-type Slot<V> = Arc<OnceLock<Arc<V>>>;
+type Slot<V> = Arc<SlotState<V>>;
+
+struct SlotState<V> {
+    /// Set by the first thread to start on the value, so that others can tell before waiting.
+    claimed: AtomicBool,
+    value: OnceLock<Arc<V>>,
+}
 
 impl<V> Memo<V> {
     fn new(capacity: usize, stats: &'static MemoStats) -> Self {
@@ -110,29 +117,62 @@ impl<V> Memo<V> {
         }
     }
 
-    fn get_or_compute(&self, pos: ChunkPos, compute: impl FnOnce() -> V) -> Arc<V> {
-        let slot = {
-            let locking = Stopwatch::start();
-            let mut map = self.shards[shard_of(pos)]
-                .lock()
-                .expect("decoration cache poisoned");
-            locking.stop(&self.stats.lock);
-            match map.get(&pos) {
-                Some(slot) => slot,
-                None => {
-                    let slot = Arc::new(OnceLock::new());
-                    map.insert(pos, slot.clone());
-                    slot
-                }
+    fn slot(&self, pos: ChunkPos) -> Slot<V> {
+        let locking = Stopwatch::start();
+        let mut map = self.shards[shard_of(pos)]
+            .lock()
+            .expect("decoration cache poisoned");
+        locking.stop(&self.stats.lock);
+        match map.get(&pos) {
+            Some(slot) => slot,
+            None => {
+                let slot = Arc::new(SlotState {
+                    claimed: AtomicBool::new(false),
+                    value: OnceLock::new(),
+                });
+                map.insert(pos, slot.clone());
+                slot
             }
-        };
-        if let Some(value) = slot.get() {
+        }
+    }
+
+    /// The values at `positions`, in that order. Those another thread is computing are left for
+    /// last, so this thread does all the work it can before it waits: neighbouring chunks share
+    /// most of what they need, and threads that waited in order ran one after the other.
+    fn get_all<const N: usize>(
+        &self,
+        positions: [ChunkPos; N],
+        compute: impl Fn(ChunkPos) -> V,
+    ) -> [Arc<V>; N] {
+        let slots = positions.map(|pos| self.slot(pos));
+        let mut values: [Option<Arc<V>>; N] = std::array::from_fn(|_| None);
+        for (index, slot) in slots.iter().enumerate() {
+            if slot.value.get().is_some() || !slot.claimed.swap(true, Ordering::Relaxed) {
+                values[index] = Some(self.fill(slot, || compute(positions[index])));
+            }
+        }
+        std::array::from_fn(|index| {
+            values[index]
+                .take()
+                .unwrap_or_else(|| self.fill(&slots[index], || compute(positions[index])))
+        })
+    }
+
+    fn get_or_compute(&self, pos: ChunkPos, compute: impl FnOnce() -> V) -> Arc<V> {
+        self.fill(&self.slot(pos), compute)
+    }
+
+    /// The slot's value: at hand, computed here, or waited for.
+    fn fill(&self, slot: &SlotState<V>, compute: impl FnOnce() -> V) -> Arc<V> {
+        if let Some(value) = slot.value.get() {
             deco_stats::hit(self.stats);
             return value.clone();
         }
+        slot.claimed.store(true, Ordering::Relaxed);
         let timer = Stopwatch::start();
         let mut computed = false;
         let value = slot
+            .value
             .get_or_init(|| {
                 computed = true;
                 Arc::new(compute())
@@ -253,18 +293,26 @@ impl DecorationCache {
         pos: ChunkPos,
         generate: &(dyn Fn(ChunkPos) -> ChunkData + Sync),
     ) -> Arc<ChunkData> {
-        self.terrain.get_or_compute(pos, || {
-            let timer = Stopwatch::start();
-            if let Some(chunk) = self.packed.get(pos) {
-                timer.stop(&deco_stats::UNPACK);
-                return chunk;
-            }
-            let timer = Stopwatch::start();
-            let chunk = generate(pos);
-            timer.stop(&deco_stats::GENERATE);
-            self.packed.insert(&chunk);
-            chunk
-        })
+        self.terrain
+            .get_or_compute(pos, || self.load_terrain(pos, generate))
+    }
+
+    /// Terrain for the memo: unpacked if it was generated before, generated otherwise.
+    fn load_terrain(
+        &self,
+        pos: ChunkPos,
+        generate: &(dyn Fn(ChunkPos) -> ChunkData + Sync),
+    ) -> ChunkData {
+        let timer = Stopwatch::start();
+        if let Some(chunk) = self.packed.get(pos) {
+            timer.stop(&deco_stats::UNPACK);
+            return chunk;
+        }
+        let timer = Stopwatch::start();
+        let chunk = generate(pos);
+        timer.stop(&deco_stats::GENERATE);
+        self.packed.insert(&chunk);
+        chunk
     }
 
     fn writes(
@@ -274,25 +322,35 @@ impl DecorationCache {
         decorator: &dyn Decorator,
         facts: &BlockFacts,
     ) -> Arc<SourceOutput> {
-        self.writes.get_or_compute(pos, || {
-            let mut ring = Vec::with_capacity(9);
-            for dz in -1..=1 {
-                for dx in -1..=1 {
-                    ring.push(self.terrain(ChunkPos::new(pos.x + dx, pos.z + dz), generate));
-                }
-            }
-            let chunks: [&ChunkData; 9] = std::array::from_fn(|index| ring[index].as_ref());
-            let timer = Stopwatch::start();
-            let mut region = DecorationRegion::new(pos, chunks, facts);
-            timer.stop(&deco_stats::REGION_NEW);
-            let timer = Stopwatch::start();
-            decorator.decorate(&mut region);
-            timer.stop(&deco_stats::DECORATE);
-            let timer = Stopwatch::start();
-            let buckets = region.into_buckets();
-            timer.stop(&deco_stats::BUCKETS);
-            buckets
-        })
+        self.writes
+            .get_or_compute(pos, || self.run_features(pos, generate, decorator, facts))
+    }
+
+    fn run_features(
+        &self,
+        pos: ChunkPos,
+        generate: &(dyn Fn(ChunkPos) -> ChunkData + Sync),
+        decorator: &dyn Decorator,
+        facts: &BlockFacts,
+    ) -> SourceOutput {
+        // North to south, then west to east within a row: the order `DecorationRegion` takes.
+        let around = std::array::from_fn(|index| {
+            ChunkPos::new(pos.x + index as i32 % 3 - 1, pos.z + index as i32 / 3 - 1)
+        });
+        let ring: [Arc<ChunkData>; 9] = self
+            .terrain
+            .get_all(around, |at| self.load_terrain(at, generate));
+        let chunks: [&ChunkData; 9] = std::array::from_fn(|index| ring[index].as_ref());
+        let timer = Stopwatch::start();
+        let mut region = DecorationRegion::new(pos, chunks, facts);
+        timer.stop(&deco_stats::REGION_NEW);
+        let timer = Stopwatch::start();
+        decorator.decorate(&mut region);
+        timer.stop(&deco_stats::DECORATE);
+        let timer = Stopwatch::start();
+        let buckets = region.into_buckets();
+        timer.stop(&deco_stats::BUCKETS);
+        buckets
     }
 }
 
@@ -336,15 +394,23 @@ pub fn decorated_chunk_with_extras(
     };
     // West to east, then north to south within a column of chunks: fixed, so overlapping
     // writes from two neighbours resolve the same way whoever asks.
-    let mut sources = Vec::with_capacity(9);
-    for dx in -1..=1 {
-        for dz in -1..=1 {
-            let source = ChunkPos::new(pos.x + dx, pos.z + dz);
+    let offset = |index: usize| (index as i32 / 3 - 1, index as i32 % 3 - 1);
+    let around = std::array::from_fn(|index| {
+        let (dx, dz) = offset(index);
+        ChunkPos::new(pos.x + dx, pos.z + dz)
+    });
+    let outputs: [Arc<SourceOutput>; 9] = cache.writes.get_all(around, |source| {
+        cache.run_features(source, generate, decorator, facts)
+    });
+    let sources: Vec<_> = outputs
+        .into_iter()
+        .enumerate()
+        .map(|(index, output)| {
             // This chunk as seen from the source: the opposite offset.
-            let bucket = ((1 - dz) * 3 + (1 - dx)) as usize;
-            sources.push((cache.writes(source, generate, decorator, facts), bucket));
-        }
-    }
+            let (dx, dz) = offset(index);
+            (output, ((1 - dz) * 3 + (1 - dx)) as usize)
+        })
+        .collect();
     timer.stop(&deco_stats::SOURCES);
     let timer = Stopwatch::start();
     // Every write of a block-entity block, numbered in application order. The last write to a
@@ -493,7 +559,7 @@ mod tests {
     use super::*;
     use crate::region::testutil::{block, facts, flat_chunk};
     use oxide_core::{BlockPos, ResourceLocation};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     /// Plants a three-block pole at each chunk's own corner and one block across each border.
     struct Poles;
@@ -521,6 +587,35 @@ mod tests {
                 (z & 15) as usize,
             ))
             .clone()
+    }
+
+    #[test]
+    fn values_come_back_in_order_and_free_work_is_done_before_waiting() {
+        let memo: Memo<i32> = Memo::new(64, &deco_stats::WRITES);
+        let at = |x| ChunkPos::new(x, 0);
+        let (claimed, wait_claimed) = std::sync::mpsc::channel();
+        let (done, wait_done) = std::sync::mpsc::channel();
+        let (memo, wait_done) = (&memo, Mutex::new(wait_done));
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                memo.get_or_compute(at(0), || {
+                    claimed.send(()).unwrap();
+                    // Held until the other thread has computed everything else: waiting in
+                    // order would never get there.
+                    let limit = std::time::Duration::from_secs(20);
+                    wait_done.lock().unwrap().recv_timeout(limit).unwrap();
+                    100
+                })
+            });
+            wait_claimed.recv().unwrap();
+            let values = memo.get_all([at(0), at(1), at(2)], |pos| {
+                if pos == at(2) {
+                    done.send(()).unwrap();
+                }
+                pos.x
+            });
+            assert_eq!(values.map(|value| *value), [100, 1, 2]);
+        });
     }
 
     #[test]
