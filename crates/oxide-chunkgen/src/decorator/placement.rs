@@ -8,6 +8,8 @@
 //! input position at once (vanilla's modifiers all draw eagerly when asked), then the rest of the
 //! chain consumes them one at a time.
 
+use std::cell::RefCell;
+
 use anyhow::Result;
 use oxide_core::{BlockPos, HeightmapType, RandomSource};
 use oxide_datapack::placement::IntProvider;
@@ -19,6 +21,7 @@ use super::feature::{place_configured_feature, Feature};
 use super::predicate::Predicate;
 use super::provider::{next_bounded, sample_height, sample_int};
 use super::simplex::info_noise;
+use crate::region::StateKey;
 use oxide_datapack::BlockFact;
 
 #[derive(Debug, Clone)]
@@ -45,6 +48,8 @@ pub enum Modifier {
         target: Predicate,
         allowed: Predicate,
         max_steps: i32,
+        /// Both predicates are [`Predicate::is_local`]: each step reads its position once.
+        local: bool,
     },
     CountOnEveryLayer(IntProvider),
     NoiseThresholdCount {
@@ -109,12 +114,17 @@ impl Modifier {
                 target_condition,
                 allowed_search_condition,
                 max_steps,
-            } => Self::EnvironmentScan {
-                upwards: matches!(direction_of_search, SearchDirection::Up),
-                target: Predicate::compile(target_condition, facts)?,
-                allowed: Predicate::compile(allowed_search_condition, facts)?,
-                max_steps: *max_steps,
-            },
+            } => {
+                let target = Predicate::compile(target_condition, facts)?;
+                let allowed = Predicate::compile(allowed_search_condition, facts)?;
+                Self::EnvironmentScan {
+                    upwards: matches!(direction_of_search, SearchDirection::Up),
+                    local: target.is_local() && allowed.is_local(),
+                    target,
+                    allowed,
+                    max_steps: *max_steps,
+                }
+            }
             PlacementModifier::CountOnEveryLayer { count } => {
                 Self::CountOnEveryLayer(count.clone())
             }
@@ -238,8 +248,14 @@ impl Modifier {
                 target,
                 allowed,
                 max_steps,
+                local,
             } => {
-                if let Some(found) = scan(cx, pos, *upwards, target, allowed, *max_steps) {
+                let found = if *local {
+                    scan_local(cx, pos, *upwards, target, allowed, *max_steps)
+                } else {
+                    scan(cx, pos, *upwards, target, allowed, *max_steps)
+                };
+                if let Some(found) = found {
                     out.push(found);
                 }
             }
@@ -305,6 +321,70 @@ fn scan(
         }
     }
     target.test(cx, pos).then_some(pos)
+}
+
+/// Answers already worked out during one scan: `(key, allowed, target)` per [`StateKey`], in a
+/// few direct-mapped slots. The predicates are local, so their answers depend on the state alone
+/// -- except `inside_world_bounds`, which a scan never needs at a position outside the world.
+type ScanCache = [Option<(StateKey, bool, bool)>; 4];
+
+/// `allowed` and `target` at `pos`, both local, from one read of the position.
+fn test_both(
+    cx: &mut FeatureContext<'_, '_, '_>,
+    pos: BlockPos,
+    allowed: &Predicate,
+    target: &Predicate,
+    cache: &mut ScanCache,
+) -> (bool, bool) {
+    let (min_y, max_y) = (cx.region.min_y(), cx.region.max_y());
+    match cx.region.probe(pos) {
+        Some(probe) => {
+            let slot = &mut cache[probe.key.slot() & 3];
+            if let Some((key, ok, hit)) = *slot {
+                if key == probe.key {
+                    return (ok, hit);
+                }
+            }
+            let ok = allowed.test_probe(cx.env, &probe, pos, min_y, max_y);
+            let hit = target.test_probe(cx.env, &probe, pos, min_y, max_y);
+            *slot = Some((probe.key, ok, hit));
+            (ok, hit)
+        }
+        None => (allowed.test(cx, pos), target.test(cx, pos)),
+    }
+}
+
+/// [`scan`] for local predicates. They are pure in the position's state and never tally, so
+/// testing both at each position, from one read, gives the same answers in the same places.
+fn scan_local(
+    cx: &mut FeatureContext<'_, '_, '_>,
+    start: BlockPos,
+    upwards: bool,
+    target: &Predicate,
+    allowed: &Predicate,
+    max_steps: i32,
+) -> Option<BlockPos> {
+    let mut cache: ScanCache = [None; 4];
+    let mut pos = start;
+    let (ok, mut hit) = test_both(cx, pos, allowed, target, &mut cache);
+    if !ok {
+        return None;
+    }
+    for _ in 0..max_steps {
+        if hit {
+            return Some(pos);
+        }
+        pos.y = pos.y.wrapping_add(if upwards { 1 } else { -1 });
+        if cx.outside_build_height(pos.y) {
+            return None;
+        }
+        let (ok, next_hit) = test_both(cx, pos, allowed, target, &mut cache);
+        hit = next_hit;
+        if !ok {
+            break;
+        }
+    }
+    hit.then_some(pos)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -379,6 +459,109 @@ fn on_every_layer(
     }
 }
 
+/// The constant an int provider always answers without drawing, if it is one.
+fn constant_int(provider: &IntProvider) -> Option<i32> {
+    match provider {
+        IntProvider::Constant(value) => Some(*value),
+        IntProvider::Tagged(tagged) => match &**tagged {
+            oxide_datapack::placement::TaggedIntProvider::Constant { value } => Some(*value),
+            _ => None,
+        },
+    }
+}
+
+impl Modifier {
+    /// Whether the modifier emits at most one position per input, in the input's column, with no
+    /// random draw and no effect besides its answer; if so, `Some(span)` where `span` bounds the
+    /// emitted y relative to the input's (`None` when it is not bounded).
+    fn quiet_span(&self) -> Option<Option<(i32, i32)>> {
+        match self {
+            Self::EnvironmentScan {
+                target,
+                allowed,
+                upwards,
+                max_steps,
+                ..
+            } => (target.is_quiet() && allowed.is_quiet()).then(|| {
+                let steps = (*max_steps).max(0);
+                Some(if *upwards { (0, steps) } else { (-steps, 0) })
+            }),
+            Self::RandomOffset {
+                xz_spread,
+                y_spread,
+            } => match (constant_int(xz_spread), constant_int(y_spread)) {
+                (Some(0), Some(dy)) => Some(Some((dy, dy))),
+                _ => None,
+            },
+            Self::Predicate(predicate) => predicate.is_quiet().then_some(Some((0, 0))),
+            Self::Heightmap(_) | Self::SurfaceWaterDepth(_) | Self::SurfaceRelative { .. } => {
+                Some(None)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Where a chain may drop a position early because the biome filter later on would drop it:
+/// the index of the first modifier of a run of [`Modifier::keeps_column_quietly`] modifiers
+/// that ends in a `biome` modifier. Such a run neither draws nor leaves its column, so a
+/// position entering it whose column holds no biome that lists the feature cannot pass the
+/// filter, and skipping the run for it changes nothing but the time spent.
+pub fn biome_gate(modifiers: &[Modifier]) -> Option<(usize, Option<(i32, i32)>)> {
+    let biome = modifiers
+        .iter()
+        .position(|m| matches!(m, Modifier::Biome))?;
+    let mut start = biome;
+    let mut span = Some((0i32, 0i32));
+    while start > 0 {
+        let Some(step) = modifiers[start - 1].quiet_span() else {
+            break;
+        };
+        span = match (span, step) {
+            (Some((lo, hi)), Some((a, b))) => Some((lo.saturating_add(a), hi.saturating_add(b))),
+            _ => None,
+        };
+        start -= 1;
+    }
+    (start < biome).then_some((start, span))
+}
+
+/// A [`biome_gate`] resolved for one run: positions entering the chain with `remaining`
+/// modifiers left are dropped when they are in the center chunk and their 4x4 column's bit in
+/// `columns` (see `DecorationRegion::center_biome_columns`) is clear.
+pub struct Gate {
+    pub remaining: usize,
+    /// Every level's column bits ORed: the answer when `span` is unbounded.
+    pub columns: u16,
+    /// Column bits per quart level from the bottom of the world (`center_biome_levels`).
+    pub levels: Vec<u16>,
+    /// Bounds on the y the biome filter will see, relative to the entering position.
+    pub span: Option<(i32, i32)>,
+    pub min_y: i32,
+}
+
+impl Gate {
+    /// Whether a center-chunk position entering the gated run can still pass the filter: some
+    /// quart it can reach (clamped into the world, as `DecorationRegion::biome` clamps) has a
+    /// biome that lists the feature in its 4x4 column.
+    fn may_pass(&self, pos: BlockPos) -> bool {
+        let bit = 1u16 << (((pos.z >> 2) & 3) * 4 + ((pos.x >> 2) & 3));
+        let Some((lo, hi)) = self.span else {
+            return self.columns & bit != 0;
+        };
+        if self.columns & bit == 0 {
+            return false;
+        }
+        let top = self.levels.len() as i32 - 1;
+        let quart = |y: i32| ((y >> 2) - (self.min_y >> 2)).clamp(0, top) as usize;
+        let (a, b) = (
+            quart(pos.y.saturating_add(lo)),
+            quart(pos.y.saturating_add(hi)),
+        );
+        self.levels[a..=b].iter().any(|level| level & bit != 0)
+    }
+}
+
 /// Runs `modifiers` from `pos`, then `feature` at every position that comes out, depth first.
 /// Returns whether any placement reported success.
 pub fn run(
@@ -386,16 +569,35 @@ pub fn run(
     cx: &mut FeatureContext<'_, '_, '_>,
     pos: BlockPos,
     feature: &Feature,
+    gate: Option<&Gate>,
 ) -> bool {
+    if let Some(gate) = gate {
+        if modifiers.len() == gate.remaining {
+            let center = cx.region.center();
+            if pos.x >> 4 == center.x && pos.z >> 4 == center.z && !gate.may_pass(pos) {
+                return false;
+            }
+        }
+    }
     let Some((modifier, rest)) = modifiers.split_first() else {
         cx.origin = pos;
         return place_configured_feature(feature, cx);
     };
-    let mut emitted = Vec::new();
+    let mut emitted = SPARE_POSITIONS
+        .with(|spare| spare.borrow_mut().pop())
+        .unwrap_or_default();
     modifier.positions(cx, pos, &mut emitted);
     let mut placed = false;
-    for next in emitted {
-        placed |= run(rest, cx, next, feature);
+    for &next in &emitted {
+        placed |= run(rest, cx, next, feature, gate);
     }
+    emitted.clear();
+    SPARE_POSITIONS.with(|spare| spare.borrow_mut().push(emitted));
     placed
+}
+
+thread_local! {
+    /// Emptied position lists for [`run`] to fill, one per chain level in use: every level of
+    /// every chain used to allocate (and grow, and free) a fresh list.
+    static SPARE_POSITIONS: RefCell<Vec<Vec<BlockPos>>> = const { RefCell::new(Vec::new()) };
 }

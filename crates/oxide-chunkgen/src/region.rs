@@ -7,13 +7,89 @@
 //! function of the terrain around it, which is what lets `crate::decorate` hand out chunks in
 //! any order and still agree (see that module).
 
+use std::cell::{Cell, OnceCell, RefCell};
+
+use ahash::AHashMap;
+
 use oxide_core::{
-    BiomeId, BlockPos, BlockState, ChunkData, ChunkPos, FastHashMap, Heightmap, HeightmapType,
-    ResourceLocation,
+    BiomeId, BlockPos, BlockState, ChunkData, ChunkPos, Heightmap, HeightmapType, ResourceLocation,
 };
 use oxide_datapack::{BlockFact, BlockFacts};
 
 use crate::fill::local_index;
+
+/// Columns across the 3x3-chunk window.
+const WINDOW: usize = 48;
+/// `written_top` for a column decoration has not written.
+const NEVER_WRITTEN: i32 = i32::MIN;
+/// Writes to reserve room for up front. A region averages about 7.5k at radius 16, and many
+/// go past 8k, where growing the list meant copying it; pages of the reservation that no write
+/// reaches are never touched, so they cost address space only.
+const RESERVED_WRITES: usize = 16384;
+/// Writes whose pages are mapped up front (see [`prefaulted`]).
+const PREFAULTED_WRITES: usize = 8192;
+/// Distinct written states to reserve room for up front: a region writes a few dozen.
+const RESERVED_STATES: usize = 64;
+/// Cells in one 16x16x16 section.
+const SECTION_CELLS: usize = 4096;
+
+/// One written section's overlay, two entries per cell (as [`local_index`]) side by side so a
+/// write touches one cache line: entry `2 * cell` holds the id of the state written there plus
+/// one (0 for a cell not written), entry `2 * cell + 1` the written cell's index into `writes`,
+/// meaningful only where the id entry is nonzero.
+type SectionWrites = Box<[u32; 2 * SECTION_CELLS]>;
+
+/// Overlay sections kept per thread for the next region, at most this many.
+const POOLED_SECTIONS: usize = 256;
+
+thread_local! {
+    /// Overlay sections a finished region handed back, every id entry zero again (the index
+    /// entries are left as they were: they mean nothing under a zero id). Reusing them saves
+    /// zeroing a fresh 32 KB per section a region first writes.
+    static SECTION_POOL: RefCell<Vec<SectionWrites>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A blank overlay section: from the pool when it has one.
+fn take_section() -> SectionWrites {
+    SECTION_POOL
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_else(|| {
+            vec![0u32; 2 * SECTION_CELLS]
+                .into_boxed_slice()
+                .try_into()
+                .expect("a section's overlay is two cells per block")
+        })
+}
+
+/// A cell of the window as [`DecorationRegion::cell`] located it: lets a caller that reads a
+/// position and then writes it do the window test and index arithmetic once.
+#[derive(Clone, Copy, Debug)]
+pub struct CellRef {
+    chunk_index: usize,
+    section_index: usize,
+    slot: usize,
+}
+
+/// The six heightmap kinds as indices into a per-chunk table.
+fn kind_index(kind: HeightmapType) -> usize {
+    match kind {
+        HeightmapType::WorldSurface => 0,
+        HeightmapType::WorldSurfaceWg => 1,
+        HeightmapType::OceanFloor => 2,
+        HeightmapType::OceanFloorWg => 3,
+        HeightmapType::MotionBlocking => 4,
+        HeightmapType::MotionBlockingNoLeaves => 5,
+    }
+}
+
+const KINDS: [HeightmapType; 6] = [
+    HeightmapType::WorldSurface,
+    HeightmapType::WorldSurfaceWg,
+    HeightmapType::OceanFloor,
+    HeightmapType::OceanFloorWg,
+    HeightmapType::MotionBlocking,
+    HeightmapType::MotionBlockingNoLeaves,
+];
 
 /// One block write a decoration made, in world coordinates.
 pub type BlockWrite = (BlockPos, BlockState);
@@ -117,33 +193,113 @@ fn post_process_pos(state: &BlockState, pos: BlockPos) -> Option<BlockPos> {
     }
 }
 
+/// Names the state at a position for the life of a region: two positions with equal keys hold
+/// equal states. A written position's key is its interned id; a terrain position's key is its
+/// section and palette entry (terrain is read-only during decoration, so its palettes never
+/// change). Lets a feature cache an answer about a state without hashing the state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateKey(u64);
+
+impl StateKey {
+    /// A small hash of the key, for direct-mapped caches.
+    pub fn slot(self) -> usize {
+        (self.0 ^ self.0 >> 29) as usize
+    }
+}
+
+/// `list` with the pages of its first `entries` entries mapped up front. The write lists outlive their regions (the
+/// decoration cache keeps them), so each region's list is fresh memory, and a store to a page
+/// not yet touched traps into the kernel: one fault per 256 writes, about 30 per region. Asking
+/// for all of them in one `madvise(MADV_POPULATE_WRITE)` call costs one trap instead. Kernels
+/// without it refuse the call, and the pages then fault in on first use as before.
+#[allow(unused_mut)]
+fn prefaulted<T>(mut list: Vec<T>, entries: usize) -> Vec<T> {
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+        }
+        const MADV_POPULATE_WRITE: i32 = 23;
+        const PAGE: usize = 4096;
+        let base = list.as_mut_ptr() as usize;
+        let start = (base + PAGE - 1) & !(PAGE - 1);
+        let end = (base + entries.min(list.capacity()) * std::mem::size_of::<T>()) & !(PAGE - 1);
+        if end > start {
+            // SAFETY: the range lies inside `list`'s allocation, and populating pages leaves
+            // their contents (none yet initialised) as they are.
+            unsafe {
+                madvise(start as *mut u8, end - start, MADV_POPULATE_WRITE);
+            }
+        }
+    }
+    list
+}
+
+/// Write lists handed back by [`give_back`], shared between threads.
+static WRITE_POOL: std::sync::Mutex<Vec<Vec<(BlockPos, u32)>>> = std::sync::Mutex::new(Vec::new());
+/// Lists kept in [`WRITE_POOL`], at most.
+const POOLED_WRITE_LISTS: usize = 256;
+
+/// Hands a write list back for a later region to fill, so its pages, already mapped, are reused
+/// instead of freed and faulted in fresh.
+fn give_back(mut list: Vec<(BlockPos, u32)>) {
+    list.clear();
+    if let Ok(mut pool) = WRITE_POOL.lock() {
+        if pool.len() < POOLED_WRITE_LISTS {
+            pool.push(list);
+        }
+    }
+}
+
+/// An empty write list: a recycled one if there is one, its pages already mapped, otherwise a
+/// new one with its reserved room mapped up front (see [`prefaulted`]).
+fn take_write_list() -> Vec<(BlockPos, u32)> {
+    let recycled = WRITE_POOL.lock().ok().and_then(|mut pool| pool.pop());
+    recycled.unwrap_or_else(|| prefaulted(Vec::with_capacity(RESERVED_WRITES), PREFAULTED_WRITES))
+}
+
+/// The last [`DecorationRegion::serial`] handed out.
+static REGION_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub struct DecorationRegion<'a> {
+    /// Unique to this region in the process (see [`Self::serial`]).
+    serial: u64,
     center: ChunkPos,
     /// Row-major from the north-west: index `(dz + 1) * 3 + (dx + 1)`.
     chunks: [&'a ChunkData; 9],
     facts: &'a BlockFacts,
     min_y: i32,
     height: i32,
-    /// Index into `writes` of each written position.
-    overlay: FastHashMap<BlockPos, u32>,
-    /// One bit per block of the window, set once the block is written: most reads are of
-    /// untouched terrain, and this answers them without probing `overlay`.
-    written: Vec<u64>,
-    /// Every written position once, in the order it was first written (so the write list is
-    /// deterministic), with its current state and that state's fact bits.
-    writes: Vec<(BlockPos, BlockState, u32)>,
-    /// Fact bits per terrain palette entry, per chunk and section: `[chunk][section][entry]`.
-    terrain_bits: [Vec<Vec<u32>>; 9],
-    /// The facts of `void_air`, what the level answers outside the window.
-    void_bits: u32,
-    /// Each chunk's stored heightmaps, by `HeightmapType` index.
+    /// Sections across the world's height.
+    sections: usize,
+    /// Per section of the window (`chunk * sections + section`, chunks as `chunks`), its
+    /// written cells, made on the section's first write (see [`SectionWrites`]).
+    overlay: Vec<Option<SectionWrites>>,
+    /// Every write in the order its position was first written, each with the id (into
+    /// `states`) of its latest state: `into_writes` hands this list back with the ids resolved.
+    writes: Vec<(BlockPos, u32)>,
+    /// Every distinct state written so far, in first-written order. A region writes a few dozen
+    /// distinct states thousands of times, so writes keep a `u32` instead of an owned
+    /// `BlockState` (two heap strings and a map) each.
+    states: Vec<BlockState>,
+    /// `states` the other way round.
+    state_ids: StateIds,
+    /// Per entry of `states`, the facts already answered for it (see [`FactCache`]).
+    state_facts: Vec<FactCache>,
+    /// Per terrain section (`chunk * sections + section`), per palette entry, the facts already
+    /// answered for that entry; made on the section's first fact query.
+    terrain_facts: Vec<OnceCell<Box<[FactCache]>>>,
+    /// Per chunk (as `chunks`), per kind (as [`kind_index`]), the terrain's stored heightmap.
     heightmaps: [[Option<&'a Heightmap>; 6]; 9],
-    /// Highest written Y per column: a column with no entry still has its terrain heights.
-    written_top: FastHashMap<(i32, i32), i32>,
+    /// Highest written Y per column of the window, `(z - min_z) * 48 + (x - min_x)`;
+    /// [`NEVER_WRITTEN`] for a column that still has its terrain heights.
+    written_top: Box<[i32]>,
+    /// The highest Y any write so far reached, [`NEVER_WRITTEN`] before the first.
+    max_written: i32,
+    /// Per kind, the highest stored height over all nine chunks (`max_y` if a chunk lacks that
+    /// map), worked out on first use.
+    stored_max: [Cell<Option<i32>>; 6],
     extras: ChunkExtras,
-    /// The last state written and its fact bits: features write runs of one state (an ore
-    /// blob, a lake), and comparing is cheaper than hashing it into the facts table again.
-    last_bits: Option<(BlockState, u32)>,
 }
 
 impl<'a> DecorationRegion<'a> {
@@ -153,30 +309,44 @@ impl<'a> DecorationRegion<'a> {
         let middle = chunks[4];
         debug_assert_eq!(middle.pos, center);
         Self {
+            serial: REGION_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             center,
             chunks,
             facts,
             min_y: middle.min_y,
             height: middle.height,
-            overlay: FastHashMap::default(),
-            written: vec![0; (48 * 48 * middle.height.max(0) as usize).div_ceil(64)],
-            writes: Vec::new(),
-            terrain_bits: chunks.map(|chunk| {
-                chunk
-                    .sections
-                    .iter()
-                    .map(|section| {
-                        let palette = section.block_states.palette();
-                        palette.iter().map(|state| facts.bits(state)).collect()
-                    })
-                    .collect()
-            }),
-            void_bits: facts.bits(&BlockState::new(ResourceLocation::minecraft("void_air"))),
-            heightmaps: chunks.map(|chunk| HEIGHTMAP_KINDS.map(|kind| chunk.heightmaps.get(&kind))),
-            written_top: FastHashMap::default(),
+            sections: ((middle.height + 15) >> 4) as usize,
+            overlay: (0..9 * ((middle.height + 15) >> 4) as usize)
+                .map(|_| None)
+                .collect(),
+            writes: take_write_list(),
+            states: Vec::with_capacity(RESERVED_STATES),
+            state_ids: StateIds::with_capacity(RESERVED_STATES),
+            state_facts: Vec::with_capacity(RESERVED_STATES),
+            terrain_facts: (0..9 * middle.sections.len())
+                .map(|_| OnceCell::new())
+                .collect(),
+            heightmaps: chunks.map(|chunk| KINDS.map(|kind| chunk.heightmaps.get(&kind))),
+            written_top: vec![NEVER_WRITTEN; WINDOW * WINDOW].into_boxed_slice(),
+            max_written: NEVER_WRITTEN,
+            stored_max: Default::default(),
             extras: ChunkExtras::default(),
-            last_bits: None,
         }
+    }
+
+    /// `written_top`'s index for a column inside the window.
+    fn column(&self, x: i32, z: i32) -> usize {
+        let dx = x - (self.center.x - 1) * 16;
+        let dz = z - (self.center.z - 1) * 16;
+        debug_assert!((0..WINDOW as i32).contains(&dx) && (0..WINDOW as i32).contains(&dz));
+        dz as usize * WINDOW + dx as usize
+    }
+
+    /// A number no other region of this process has, never 0: a feature that remembers
+    /// [`StateKey`]s or interned ids from one placement to the next tags them with it, since
+    /// both name states only within one region.
+    pub fn serial(&self) -> u64 {
+        self.serial
     }
 
     pub fn center(&self) -> ChunkPos {
@@ -212,81 +382,201 @@ impl<'a> DecorationRegion<'a> {
 
     /// Whether `pos` is inside the window and the world's height.
     pub fn contains(&self, pos: BlockPos) -> bool {
-        pos.y >= self.min_y && pos.y < self.max_y() && self.chunk_at(pos.x, pos.z).is_some()
+        self.locate(pos).is_some()
     }
 
-    fn terrain_block(&self, pos: BlockPos) -> Option<&'a BlockState> {
+    /// `pos` as (chunk index as `chunks`, section index, cell index as [`local_index`]), or
+    /// `None` outside the window and the world's height: the same test as [`Self::contains`].
+    #[inline]
+    fn locate(&self, pos: BlockPos) -> Option<(usize, usize, usize)> {
         if pos.y < self.min_y || pos.y >= self.max_y() {
             return None;
         }
-        let chunk = self.chunk_at(pos.x, pos.z)?;
-        let section = chunk.sections.get(((pos.y - self.min_y) >> 4) as usize)?;
+        let y = pos.y - self.min_y;
+        let dx = (pos.x >> 4) - self.center.x;
+        let dz = (pos.z >> 4) - self.center.z;
+        if !(-1..=1).contains(&dx) || !(-1..=1).contains(&dz) {
+            return None;
+        }
+        let chunk_index = ((dz + 1) * 3 + (dx + 1)) as usize;
         let slot = local_index(
             (pos.x & 15) as usize,
-            ((pos.y - self.min_y) & 15) as usize,
+            (y & 15) as usize,
             (pos.z & 15) as usize,
         );
-        Some(section.block_states.get(slot))
+        Some((chunk_index, (y >> 4) as usize, slot))
     }
 
-    /// `pos`'s bit in `written`, or `None` outside the window.
-    fn written_slot(&self, pos: BlockPos) -> Option<usize> {
-        if pos.y < self.min_y || pos.y >= self.max_y() {
-            return None;
-        }
-        let x = pos.x - (self.center.x - 1) * 16;
-        let z = pos.z - (self.center.z - 1) * 16;
-        if !(0..48).contains(&x) || !(0..48).contains(&z) {
-            return None;
-        }
-        Some((((pos.y - self.min_y) * 48 + z) * 48 + x) as usize)
+    /// The id written at a located cell, if decoration wrote one there.
+    #[inline]
+    fn written(&self, chunk_index: usize, section_index: usize, slot: usize) -> Option<u32> {
+        let cells = self.overlay[chunk_index * self.sections + section_index].as_deref()?;
+        let id = cells[2 * (slot & (SECTION_CELLS - 1))];
+        (id != 0).then(|| id - 1)
     }
 
-    /// Index into `writes` of the write at `pos`, if decoration wrote there.
-    fn written_index(&self, pos: BlockPos) -> Option<usize> {
-        let slot = self.written_slot(pos)?;
-        if self.written[slot >> 6] & (1 << (slot & 63)) == 0 {
-            return None;
-        }
-        self.overlay.get(&pos).map(|&index| index as usize)
+    /// `pos` located once for [`Self::block_keyed_at`] and [`Self::set_block_id_at`], or `None`
+    /// outside the window and the world's height (the test [`Self::contains`] makes).
+    #[inline]
+    pub fn cell(&self, pos: BlockPos) -> Option<CellRef> {
+        let (chunk_index, section_index, slot) = self.locate(pos)?;
+        Some(CellRef {
+            chunk_index,
+            section_index,
+            slot,
+        })
     }
 
     /// The block at `pos` as decoration so far left it, or `None` outside the window.
     pub fn block(&self, pos: BlockPos) -> Option<&BlockState> {
-        match self.written_index(pos) {
-            Some(index) => Some(&self.writes[index].1),
-            None => self.terrain_block(pos),
+        let (chunk_index, section_index, slot) = self.locate(pos)?;
+        if let Some(id) = self.written(chunk_index, section_index, slot) {
+            return Some(&self.states[id as usize]);
         }
+        let section = self.chunks[chunk_index].sections.get(section_index)?;
+        Some(section.block_states.get(slot))
     }
 
-    /// The fact bits of the block at `pos` (`BlockFacts::bits`), or `None` outside the window.
-    pub fn bits(&self, pos: BlockPos) -> Option<u32> {
-        if let Some(index) = self.written_index(pos) {
-            return Some(self.writes[index].2);
-        }
-        if pos.y < self.min_y || pos.y >= self.max_y() {
-            return None;
-        }
-        let chunk = self.chunk_index(pos.x, pos.z)?;
-        let section_index = ((pos.y - self.min_y) >> 4) as usize;
-        let section = self.chunks[chunk].sections.get(section_index)?;
-        let slot = local_index(
-            (pos.x & 15) as usize,
-            ((pos.y - self.min_y) & 15) as usize,
-            (pos.z & 15) as usize,
-        );
-        let entry = section.block_states.indices()[slot] as usize;
-        Some(self.terrain_bits[chunk][section_index][entry])
+    /// [`Self::block`] together with a [`StateKey`] for the state, or `None` outside the window.
+    pub fn block_keyed(&self, pos: BlockPos) -> Option<(StateKey, &BlockState)> {
+        self.block_keyed_at(self.cell(pos)?)
     }
 
-    /// [`Self::bits`], with `void_air`'s outside the window: the facts of `block_in(pos)`.
-    pub fn bits_or_void(&self, pos: BlockPos) -> u32 {
-        self.bits(pos).unwrap_or(self.void_bits)
+    /// [`Self::block_keyed`] at a cell [`Self::cell`] located.
+    #[inline]
+    pub fn block_keyed_at(&self, cell: CellRef) -> Option<(StateKey, &BlockState)> {
+        let CellRef {
+            chunk_index,
+            section_index,
+            slot,
+        } = cell;
+        if let Some(id) = self.written(chunk_index, section_index, slot) {
+            return Some((StateKey(1 << 63 | u64::from(id)), &self.states[id as usize]));
+        }
+        let chunk = self.chunks[chunk_index];
+        let section = chunk.sections.get(section_index)?;
+        let states = &section.block_states;
+        let entry = states.indices()[slot] as usize;
+        let section_key = (chunk_index * chunk.sections.len() + section_index) as u64;
+        Some((
+            StateKey(section_key << 32 | entry as u64),
+            &states.palette()[entry],
+        ))
     }
 
     /// Whether `fact` holds at `pos`. Outside the window nothing holds.
     pub fn is(&self, pos: BlockPos, fact: BlockFact) -> bool {
-        self.bits(pos).is_some_and(|bits| bits & fact as u32 != 0)
+        self.fact_at(pos, fact).unwrap_or(false)
+    }
+
+    /// Whether `fact` holds for the block at `pos`, or `None` outside the window: the same
+    /// answer as `facts().is(block(pos)?, fact)`, but each palette entry and each written state
+    /// asks the table at most once per fact.
+    pub fn fact_at(&self, pos: BlockPos, fact: BlockFact) -> Option<bool> {
+        let (chunk_index, section_index, slot) = self.locate(pos)?;
+        if let Some(id) = self.written(chunk_index, section_index, slot) {
+            let id = id as usize;
+            return Some(self.state_facts[id].is(self.facts, &self.states[id], fact));
+        }
+        let chunk = self.chunks[chunk_index];
+        let section = chunk.sections.get(section_index)?;
+        let states = &section.block_states;
+        let entry = states.indices()[slot] as usize;
+        let cache = self.terrain_facts[chunk_index * chunk.sections.len() + section_index]
+            .get_or_init(|| {
+                (0..states.palette().len())
+                    .map(|_| FactCache::default())
+                    .collect()
+            });
+        Some(cache[entry].is(self.facts, &states.palette()[entry], fact))
+    }
+
+    /// One read of `pos` that answers its state, its [`StateKey`] and any number of facts, or
+    /// `None` outside the window: what [`Self::block_keyed`] and [`Self::fact_at`] each answer,
+    /// for the price of one lookup.
+    pub fn probe(&self, pos: BlockPos) -> Option<Probe<'_>> {
+        let (chunk_index, section_index, slot) = self.locate(pos)?;
+        if let Some(id) = self.written(chunk_index, section_index, slot) {
+            return Some(Probe {
+                key: StateKey(1 << 63 | u64::from(id)),
+                state: &self.states[id as usize],
+                cache: &self.state_facts[id as usize],
+                facts: self.facts,
+            });
+        }
+        let chunk = self.chunks[chunk_index];
+        let section = chunk.sections.get(section_index)?;
+        let states = &section.block_states;
+        let entry = states.indices()[slot] as usize;
+        let section_key = chunk_index * chunk.sections.len() + section_index;
+        let cache = self.terrain_facts[section_key].get_or_init(|| {
+            (0..states.palette().len())
+                .map(|_| FactCache::default())
+                .collect()
+        });
+        Some(Probe {
+            key: StateKey((section_key as u64) << 32 | entry as u64),
+            state: &states.palette()[entry],
+            cache: &cache[entry],
+            facts: self.facts,
+        })
+    }
+
+    /// The center chunk's biomes that `wanted` accepts, per quart level: entry `i` holds bit
+    /// `qz * 4 + qx` (`qx = (x >> 2) & 3`, `qz = (z >> 2) & 3`) for each 4x4 column whose stored
+    /// quart at level `i`, counted from the bottom of the world, is accepted. [`Self::biome`]
+    /// clamps y into the world, so a position maps to one of these levels.
+    pub fn center_biome_levels(&self, mut wanted: impl FnMut(&BiomeId) -> bool) -> Vec<u16> {
+        let sections = &self.chunks[4].sections;
+        let mut levels = vec![0u16; sections.len() * 4];
+        let mut accepted: Vec<bool> = Vec::new();
+        for (s, section) in sections.iter().enumerate() {
+            let biomes = &section.biomes;
+            accepted.clear();
+            accepted.extend(biomes.palette().iter().map(&mut wanted));
+            if !accepted.iter().any(|&yes| yes) {
+                continue;
+            }
+            for (slot, &entry) in biomes.indices().iter().enumerate() {
+                if accepted[entry as usize] {
+                    // A biome slot is `((qy * 4 + qz) * 4 + qx)`.
+                    levels[s * 4 + (slot >> 4)] |= 1 << (slot & 15);
+                }
+            }
+        }
+        levels
+    }
+
+    /// The center chunk's stored biomes, each with the levels [`Self::center_biome_levels`]
+    /// gives for a filter accepting just it: one pass over the chunk's biomes, which a
+    /// decoration step then combines per feature instead of passing over them per feature.
+    pub fn center_biomes(&self) -> CenterBiomes<'a> {
+        let sections = &self.chunks[4].sections;
+        let levels = sections.len() * 4;
+        let mut biomes: Vec<(&'a BiomeId, Vec<u16>)> = Vec::new();
+        let mut which: Vec<usize> = Vec::new();
+        for (s, section) in sections.iter().enumerate() {
+            let palette = section.biomes.palette();
+            // Per palette entry, its place in `biomes`, added on the entry's first use.
+            which.clear();
+            which.resize(palette.len(), usize::MAX);
+            for (slot, &entry) in section.biomes.indices().iter().enumerate() {
+                let entry = entry as usize;
+                if which[entry] == usize::MAX {
+                    let biome = &palette[entry];
+                    which[entry] = match biomes.iter().position(|(known, _)| *known == biome) {
+                        Some(index) => index,
+                        None => {
+                            biomes.push((biome, vec![0u16; levels]));
+                            biomes.len() - 1
+                        }
+                    };
+                }
+                // A biome slot is `((qy * 4 + qz) * 4 + qx)`.
+                biomes[which[entry]].1[s * 4 + (slot >> 4)] |= 1 << (slot & 15);
+            }
+        }
+        CenterBiomes { levels, biomes }
     }
 
     /// Writes `state` at `pos`. Returns `false`, writing nothing, outside the window -- the
@@ -296,7 +586,7 @@ impl<'a> DecorationRegion<'a> {
     /// feature uses: a block with a post-process rule ([`post_process_pos`]) is marked.
     pub fn set_block(&mut self, pos: BlockPos, state: BlockState) -> bool {
         let mark = post_process_pos(&state, pos);
-        if !self.write(pos, state) {
+        if !self.set_block_known_shape(pos, state) {
             return false;
         }
         if let Some(mark) = mark {
@@ -308,41 +598,118 @@ impl<'a> DecorationRegion<'a> {
     /// [`Self::set_block`] for writes vanilla makes with `UPDATE_KNOWN_SHAPE` (trees) or straight
     /// into the section (`OreFeature`'s `BulkSectionAccess`): nothing is marked.
     pub fn set_block_known_shape(&mut self, pos: BlockPos, state: BlockState) -> bool {
-        self.write(pos, state)
+        let Some(cell) = self.locate(pos) else {
+            return false;
+        };
+        let (hash, found) = self.state_ids.find(&self.states, &state);
+        let id = match found {
+            Some(id) => id,
+            None => self.add_state(hash, state),
+        };
+        self.write_id(pos, cell, id);
+        true
     }
 
-    fn write(&mut self, pos: BlockPos, state: BlockState) -> bool {
-        if !self.contains(pos) {
+    /// [`Self::set_block`] for a state the caller keeps, such as one from a feature's config:
+    /// the state is cloned only the first time this region sees it.
+    pub fn set_block_ref(&mut self, pos: BlockPos, state: &BlockState) -> bool {
+        if !self.set_block_ref_known_shape(pos, state) {
             return false;
         }
+        if let Some(mark) = post_process_pos(state, pos) {
+            self.mark_post_process(mark);
+        }
+        true
+    }
+
+    /// [`Self::set_block_known_shape`] for a state the caller keeps.
+    pub fn set_block_ref_known_shape(&mut self, pos: BlockPos, state: &BlockState) -> bool {
+        let Some(cell) = self.locate(pos) else {
+            return false;
+        };
+        let id = self.intern(state);
+        self.write_id(pos, cell, id);
+        true
+    }
+
+    /// The id [`Self::set_block_id`] writes `state` with. Interning a state that is then never
+    /// written leaves it in the table unused; the writes are unaffected.
+    pub fn intern(&mut self, state: &BlockState) -> u32 {
+        let (hash, found) = self.state_ids.find(&self.states, state);
+        match found {
+            Some(id) => id,
+            None => self.add_state(hash, state.clone()),
+        }
+    }
+
+    /// [`Self::set_block_known_shape`] for a state already interned with [`Self::intern`]: no
+    /// hashing of the state per write, and nothing is marked.
+    pub fn set_block_id(&mut self, pos: BlockPos, id: u32) -> bool {
+        debug_assert!((id as usize) < self.states.len());
+        let Some(cell) = self.locate(pos) else {
+            return false;
+        };
+        self.write_id(pos, cell, id);
+        true
+    }
+
+    /// [`Self::set_block_id`] at `pos`, already located by [`Self::cell`] as `cell`.
+    #[inline]
+    pub fn set_block_id_at(&mut self, pos: BlockPos, cell: CellRef, id: u32) {
+        debug_assert!((id as usize) < self.states.len());
+        debug_assert_eq!(
+            self.locate(pos),
+            Some((cell.chunk_index, cell.section_index, cell.slot))
+        );
+        self.write_id(pos, (cell.chunk_index, cell.section_index, cell.slot), id);
+    }
+
+    /// Interns a state `state_ids` does not hold yet, `hash` being its [`StateIds`] hash.
+    fn add_state(&mut self, hash: u64, state: BlockState) -> u32 {
+        let id = self.states.len() as u32;
+        self.state_ids.add(hash, id);
+        self.states.push(state);
+        self.state_facts.push(FactCache::default());
+        id
+    }
+
+    /// Records the write of state `id` at `pos`, located by [`Self::locate`] as `cell`. A
+    /// position written before keeps its place in `writes` and takes the new state.
+    fn write_id(&mut self, pos: BlockPos, cell: (usize, usize, usize), id: u32) {
         // Vanilla (Paper's `WorldGenRegion.setBlock`, as `LevelChunk.setBlockState`) drops the
         // block entity when its block changes to another block.
-        let block = &state.name;
-        self.extras
-            .block_entities
-            .retain(|entity| entity.pos != pos || entity.block == *block);
-        let bits = match &self.last_bits {
-            Some((last, bits)) if *last == state => *bits,
-            _ => {
-                let bits = self.facts.bits(&state);
-                self.last_bits = Some((state.clone(), bits));
-                bits
-            }
-        };
-        match self.written_index(pos) {
-            Some(index) => self.writes[index] = (pos, state, bits),
-            None => {
-                let slot = self
-                    .written_slot(pos)
-                    .expect("a written position is in the window");
-                self.written[slot >> 6] |= 1 << (slot & 63);
-                self.overlay.insert(pos, self.writes.len() as u32);
-                self.writes.push((pos, state, bits));
-            }
+        if !self.extras.block_entities.is_empty() {
+            let block = &self.states[id as usize].name;
+            self.extras
+                .block_entities
+                .retain(|entity| entity.pos != pos || entity.block == *block);
         }
-        let top = self.written_top.entry((pos.x, pos.z)).or_insert(pos.y);
-        *top = (*top).max(pos.y);
-        true
+        let (chunk_index, section_index, slot) = cell;
+        let at = 2 * (slot & (SECTION_CELLS - 1));
+        let cells = self.overlay[chunk_index * self.sections + section_index]
+            .get_or_insert_with(take_section);
+        if cells[at] != 0 {
+            self.writes[cells[at + 1] as usize].1 = id;
+        } else {
+            cells[at + 1] = self.writes.len() as u32;
+            if self.writes.len() == self.writes.capacity() {
+                // Past the reserved room: double it in one step and map its pages up front.
+                let mut grown = std::mem::take(&mut self.writes);
+                grown.reserve_exact(grown.capacity().max(RESERVED_WRITES));
+                let entries = grown.capacity();
+                self.writes = prefaulted(grown, entries);
+            }
+            self.writes.push((pos, id));
+        }
+        cells[at] = id + 1;
+        let column = self.column(pos.x, pos.z);
+        let top = &mut self.written_top[column];
+        *top = if *top == NEVER_WRITTEN {
+            pos.y
+        } else {
+            (*top).max(pos.y)
+        };
+        self.max_written = self.max_written.max(pos.y);
     }
 
     /// Fills in the block entity of the block now at `pos` with `snbt` (see
@@ -397,12 +764,18 @@ impl<'a> DecorationRegion<'a> {
     /// written column is rescanned, since vanilla keeps its heightmaps current block by block
     /// and a later feature must see the tree an earlier one planted.
     pub fn height(&self, kind: HeightmapType, x: i32, z: i32) -> Option<i32> {
-        let chunk = self.chunk_index(x, z)?;
-        let stored = self.heightmaps[chunk][kind_index(kind)]
+        let dx = (x >> 4) - self.center.x;
+        let dz = (z >> 4) - self.center.z;
+        if !(-1..=1).contains(&dx) || !(-1..=1).contains(&dz) {
+            return None;
+        }
+        let chunk_index = ((dz + 1) * 3 + (dx + 1)) as usize;
+        let stored = self.heightmaps[chunk_index][kind_index(kind)]
             .map(|map| map.get((x & 15) as usize, (z & 15) as usize) + self.min_y);
-        let Some(&written_top) = self.written_top.get(&(x, z)) else {
+        let written_top = self.written_top[self.column(x, z)];
+        if written_top == NEVER_WRITTEN {
             return Some(stored.unwrap_or(self.min_y));
-        };
+        }
         let fact = height_fact(kind);
         let start = stored
             .unwrap_or(self.max_y())
@@ -416,6 +789,40 @@ impl<'a> DecorationRegion<'a> {
             y -= 1;
         }
         Some(self.min_y)
+    }
+
+    /// A bound no column of the window exceeds: `height(kind, x, z) <= height_bound(kind)` for
+    /// every `(x, z)` inside it, as decoration has left it so far. `height` answers an unwritten
+    /// column from its stored map, and rescans a written one from at most
+    /// `max(stored, written_top + 1)`, so the stored maps' maximum and the highest write bound it.
+    pub fn height_bound(&self, kind: HeightmapType) -> i32 {
+        let k = kind_index(kind);
+        let stored = match self.stored_max[k].get() {
+            Some(v) => v,
+            None => {
+                let mut v = self.min_y;
+                for maps in &self.heightmaps {
+                    v = v.max(match maps[k] {
+                        Some(map) => {
+                            (0..16)
+                                .flat_map(|z| (0..16).map(move |x| map.get(x, z)))
+                                .max()
+                                .unwrap_or(0)
+                                + self.min_y
+                        }
+                        None => self.max_y(),
+                    });
+                }
+                self.stored_max[k].set(Some(v));
+                v
+            }
+        };
+        let written = if self.max_written == NEVER_WRITTEN {
+            self.min_y
+        } else {
+            (self.max_written + 1).min(self.max_y())
+        };
+        stored.max(written)
     }
 
     /// The biome at `pos`, read from the nearest stored 4x4x4 quart, or `None` outside the
@@ -443,13 +850,31 @@ impl<'a> DecorationRegion<'a> {
         for chunk in self.chunks {
             for section in &chunk.sections {
                 let palette = section.biomes.palette();
-                let mut used = vec![false; palette.len()];
-                for &index in section.biomes.indices() {
-                    used[index as usize] = true;
-                }
-                for (entry, in_use) in palette.iter().zip(used) {
-                    if in_use && !found.contains(&entry) {
+                // The entries in use, as a mask (a biome palette has at most 64 entries in use,
+                // one per quart; a longer one falls back to a list), walked in palette order.
+                let mut add = |entry: &'a BiomeId| {
+                    if !found.contains(&entry) {
                         found.push(entry);
+                    }
+                };
+                if palette.len() <= 64 {
+                    let mut used = 0u64;
+                    for &index in section.biomes.indices() {
+                        used |= 1 << index;
+                    }
+                    while used != 0 {
+                        add(&palette[used.trailing_zeros() as usize]);
+                        used &= used - 1;
+                    }
+                } else {
+                    let mut used = vec![false; palette.len()];
+                    for &index in section.biomes.indices() {
+                        used[index as usize] = true;
+                    }
+                    for (entry, in_use) in palette.iter().zip(used) {
+                        if in_use {
+                            add(entry);
+                        }
                     }
                 }
             }
@@ -466,64 +891,187 @@ impl<'a> DecorationRegion<'a> {
     /// north-west as [`Self::new`] takes the chunks), each in first-write order, and everything
     /// else the features left.
     pub(crate) fn into_buckets(mut self) -> (SplitWrites, ChunkExtras) {
-        let mut states: Vec<(BlockState, u32)> = Vec::new();
-        let mut numbers: FastHashMap<BlockState, u16> = FastHashMap::default();
-        let mut last = 0u16;
-        let mut buckets: [Vec<PackedWrite>; 9] = Default::default();
-        for (pos, state, bits) in std::mem::take(&mut self.writes) {
-            let Some(index) = self.chunk_index(pos.x, pos.z) else {
-                continue;
-            };
-            // Features write runs of one state; comparing is cheaper than hashing.
-            if states.get(last as usize).is_none_or(|(s, _)| *s != state) {
-                last = match numbers.get(&state) {
-                    Some(&number) => number,
-                    None => {
-                        let number = u16::try_from(states.len()).expect("under 65536 states");
-                        states.push((state.clone(), bits));
-                        numbers.insert(state, number);
-                        number
-                    }
-                };
+        self.recycle_overlay();
+        let facts = self.facts;
+        let states: Vec<_> = std::mem::take(&mut self.states)
+            .into_iter()
+            .map(|state| {
+                let bits = facts.bits(&state);
+                (state, bits)
+            })
+            .collect();
+        assert!(states.len() <= 1 << 16, "under 65536 states");
+        let writes = std::mem::take(&mut self.writes);
+        let index_of = |pos: &BlockPos| self.chunk_index(pos.x, pos.z);
+        let mut sizes = [0usize; 9];
+        for (pos, _) in &writes {
+            if let Some(index) = index_of(pos) {
+                sizes[index] += 1;
             }
-            buckets[index].push(PackedWrite::new(pos, self.min_y, last));
         }
-        let writes = SplitWrites {
+        let mut buckets: [Vec<PackedWrite>; 9] = sizes.map(Vec::with_capacity);
+        for (pos, id) in &writes {
+            if let Some(index) = index_of(pos) {
+                buckets[index].push(PackedWrite::new(*pos, self.min_y, *id as u16));
+            }
+        }
+        give_back(writes);
+        let split = SplitWrites {
             states,
             buckets: buckets.map(Vec::into_boxed_slice),
         };
-        (writes, self.extras)
+        (split, std::mem::take(&mut self.extras))
     }
 
     /// [`Self::into_writes`] and everything else the features left, in the order they left it.
-    pub fn into_parts(self) -> (Vec<BlockWrite>, ChunkExtras) {
-        let writes = self
-            .writes
-            .into_iter()
-            .map(|(pos, state, _)| (pos, state))
+    pub fn into_parts(mut self) -> (Vec<BlockWrite>, ChunkExtras) {
+        self.recycle_overlay();
+        let states = std::mem::take(&mut self.states);
+        let writes = std::mem::take(&mut self.writes);
+        let owned = writes
+            .iter()
+            .map(|&(pos, id)| (pos, states[id as usize].clone()))
             .collect();
-        (writes, self.extras)
+        give_back(writes);
+        (owned, std::mem::take(&mut self.extras))
+    }
+
+    /// Hands the overlay's sections back to the thread's pool, clearing just the id entries
+    /// `writes` names (every nonzero id entry is one of them). Leaves the overlay empty.
+    fn recycle_overlay(&mut self) {
+        for index in 0..self.writes.len() {
+            let pos = self.writes[index].0;
+            let Some((chunk_index, section_index, slot)) = self.locate(pos) else {
+                continue;
+            };
+            let section = &mut self.overlay[chunk_index * self.sections + section_index];
+            if let Some(cells) = section.as_mut() {
+                cells[2 * (slot & (SECTION_CELLS - 1))] = 0;
+            }
+        }
+        // `try_with`: a region dropped while its thread is torn down just frees its sections.
+        let _ = SECTION_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            for section in self.overlay.iter_mut() {
+                let Some(cells) = section.take() else {
+                    continue;
+                };
+                debug_assert!(cells.iter().step_by(2).all(|&id| id == 0));
+                if pool.len() < POOLED_SECTIONS {
+                    pool.push(cells);
+                }
+            }
+        });
     }
 }
 
-const HEIGHTMAP_KINDS: [HeightmapType; 6] = [
-    HeightmapType::WorldSurface,
-    HeightmapType::WorldSurfaceWg,
-    HeightmapType::OceanFloor,
-    HeightmapType::OceanFloorWg,
-    HeightmapType::MotionBlocking,
-    HeightmapType::MotionBlockingNoLeaves,
-];
+impl Drop for DecorationRegion<'_> {
+    fn drop(&mut self) {
+        self.recycle_overlay();
+    }
+}
 
-/// `kind`'s index in [`HEIGHTMAP_KINDS`].
-fn kind_index(kind: HeightmapType) -> usize {
-    match kind {
-        HeightmapType::WorldSurface => 0,
-        HeightmapType::WorldSurfaceWg => 1,
-        HeightmapType::OceanFloor => 2,
-        HeightmapType::OceanFloorWg => 3,
-        HeightmapType::MotionBlocking => 4,
-        HeightmapType::MotionBlockingNoLeaves => 5,
+/// [`DecorationRegion::states`] the other way round, without a second copy of each state (a
+/// region's interning used to clone every new state once for the list and once for a map key):
+/// per hash of a state, the last id interned with that hash, earlier ids with an equal hash
+/// chained through `next`. A lookup compares against the states themselves, so a hash collision
+/// costs a comparison, never a wrong id.
+#[derive(Default)]
+struct StateIds {
+    hasher: ahash::RandomState,
+    heads: AHashMap<u64, u32>,
+    /// Per id, the previous id with the same hash, or [`NO_STATE`].
+    next: Vec<u32>,
+}
+
+const NO_STATE: u32 = u32::MAX;
+
+impl StateIds {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            hasher: ahash::RandomState::new(),
+            heads: AHashMap::with_capacity(capacity),
+            next: Vec::with_capacity(capacity),
+        }
+    }
+
+    /// `state`'s hash, and its id if `states` holds it.
+    fn find(&self, states: &[BlockState], state: &BlockState) -> (u64, Option<u32>) {
+        let hash = self.hasher.hash_one(state);
+        let mut id = self.heads.get(&hash).copied().unwrap_or(NO_STATE);
+        while id != NO_STATE {
+            if states[id as usize] == *state {
+                return (hash, Some(id));
+            }
+            id = self.next[id as usize];
+        }
+        (hash, None)
+    }
+
+    /// Records `id`, the next id, for a state with hash `hash`.
+    fn add(&mut self, hash: u64, id: u32) {
+        debug_assert_eq!(id as usize, self.next.len());
+        self.next
+            .push(self.heads.insert(hash, id).unwrap_or(NO_STATE));
+    }
+}
+
+/// [`DecorationRegion::center_biomes`]: the center chunk's distinct stored biomes in first-seen
+/// order, each with its quart levels.
+pub struct CenterBiomes<'r> {
+    levels: usize,
+    biomes: Vec<(&'r BiomeId, Vec<u16>)>,
+}
+
+impl CenterBiomes<'_> {
+    /// [`DecorationRegion::center_biome_levels`] for `wanted`: the levels of every biome it
+    /// accepts, combined.
+    pub fn levels(&self, mut wanted: impl FnMut(&BiomeId) -> bool) -> Vec<u16> {
+        let mut levels = vec![0u16; self.levels];
+        for (biome, bits) in &self.biomes {
+            if wanted(biome) {
+                for (level, bit) in levels.iter_mut().zip(bits) {
+                    *level |= bit;
+                }
+            }
+        }
+        levels
+    }
+}
+
+/// One position's state as [`DecorationRegion::probe`] read it.
+pub struct Probe<'r> {
+    pub key: StateKey,
+    pub state: &'r BlockState,
+    cache: &'r FactCache,
+    facts: &'r BlockFacts,
+}
+
+impl Probe<'_> {
+    /// Whether `fact` holds for the state, through the region's per-state fact cache.
+    #[inline]
+    pub fn is(&self, fact: BlockFact) -> bool {
+        self.cache.is(self.facts, self.state, fact)
+    }
+}
+
+/// The facts of one block state, looked up on the first question: the low half is all ones
+/// once they are known (0 before), the high half holds `BlockFacts::bits`. Every `BlockFact` is
+/// one bit, and `bits(state) & fact` is `is(state, fact)`, so one table lookup answers every
+/// fact a region later asks about the state, where it used to be one lookup per fact.
+#[derive(Default)]
+struct FactCache(Cell<u64>);
+
+impl FactCache {
+    #[inline]
+    fn is(&self, facts: &BlockFacts, state: &BlockState, fact: BlockFact) -> bool {
+        let bit = u64::from(fact as u32);
+        let mut known = self.0.get();
+        if known == 0 {
+            known = u64::from(u32::MAX) | u64::from(facts.bits(state)) << 32;
+            self.0.set(known);
+        }
+        known & (bit << 32) != 0
     }
 }
 
@@ -668,10 +1216,95 @@ mod tests {
         // Rewriting a position keeps its place in the order and its last state.
         assert!(region.set_block(inside, block("oak_log")));
         assert!(region.set_block(next_door, block("stone")));
+        assert!(region.set_block_ref(inside, &block("air")));
+        assert!(region.set_block_ref(inside, &block("oak_log")));
+        let resolved = region.into_writes();
+        let expected = vec![(next_door, block("stone")), (inside, block("oak_log"))];
+        assert_eq!(resolved, expected);
+    }
+
+    #[test]
+    fn state_keys_name_states_and_ids_write_them() {
+        let facts = facts();
+        let chunks = flat_ring(ChunkPos::new(0, 0), 64);
+        let mut region = DecorationRegion::new(ChunkPos::new(0, 0), refs(&chunks), &facts);
+        let stone_a = BlockPos::new(1, 10, 1);
+        let stone_b = BlockPos::new(20, 30, -7);
+        let air = BlockPos::new(1, 100, 1);
+        let key = |region: &DecorationRegion<'_>, pos| region.block_keyed(pos).unwrap().0;
+        assert_eq!(region.block_keyed(stone_a).unwrap().1, &block("stone"));
+        assert_ne!(key(&region, stone_a), key(&region, air));
+        assert!(region.block_keyed(BlockPos::new(100, 10, 1)).is_none());
+
+        let log = region.intern(&block("oak_log"));
+        assert_eq!(region.intern(&block("oak_log")), log);
+        assert!(region.set_block_id(stone_a, log));
+        assert!(region.set_block_id(stone_b, log));
+        assert!(!region.set_block_id(BlockPos::new(100, 10, 1), log));
+        assert_eq!(key(&region, stone_a), key(&region, stone_b));
+        assert_eq!(region.block_keyed(stone_b).unwrap().1, &block("oak_log"));
+        assert_eq!(region.height(HeightmapType::WorldSurface, 1, 1), Some(64));
+        let writes: Vec<BlockWrite> = region.into_writes();
         assert_eq!(
-            region.into_writes(),
-            vec![(next_door, block("stone")), (inside, block("oak_log"))]
+            writes,
+            vec![(stone_a, block("oak_log")), (stone_b, block("oak_log"))]
         );
+    }
+
+    #[test]
+    fn a_later_region_sees_none_of_an_earlier_ones_writes() {
+        let facts = facts();
+        let chunks = flat_ring(ChunkPos::new(0, 0), 64);
+        let a = BlockPos::new(1, 10, 1);
+        let b = BlockPos::new(-3, 70, 17);
+        for round in 0..3 {
+            // Rounds 1 and 2 write into sections the previous region handed back to the pool,
+            // one through `into_writes` and one through a plain drop.
+            let mut region = DecorationRegion::new(ChunkPos::new(0, 0), refs(&chunks), &facts);
+            assert_eq!(region.block(a), Some(&block("stone")));
+            assert_eq!(region.block(b), Some(&block("air")));
+            let log = region.intern(&block("oak_log"));
+            let cell = region.cell(b).unwrap();
+            assert_eq!(region.block_keyed_at(cell).unwrap().1, &block("air"));
+            region.set_block_id_at(b, cell, log);
+            assert!(region.set_block(a, block("deepslate")));
+            assert!(region.set_block(b, block("coal_ore")));
+            assert_eq!(region.block_keyed_at(cell).unwrap().1, &block("coal_ore"));
+            assert!(region.cell(BlockPos::new(100, 10, 1)).is_none());
+            assert!(region.cell(BlockPos::new(1, 320, 1)).is_none());
+            if round == 1 {
+                drop(region);
+                continue;
+            }
+            let writes: Vec<BlockWrite> = region.into_writes();
+            assert_eq!(
+                writes,
+                vec![(b, block("coal_ore")), (a, block("deepslate"))]
+            );
+        }
+    }
+
+    #[test]
+    fn height_bound_covers_every_column_as_writes_go() {
+        let facts = facts();
+        let chunks = flat_ring(ChunkPos::new(0, 0), 64);
+        let mut region = DecorationRegion::new(ChunkPos::new(0, 0), refs(&chunks), &facts);
+        let all = |region: &DecorationRegion<'_>, kind| {
+            (-16..32)
+                .flat_map(|z| (-16..32).map(move |x| (x, z)))
+                .map(|(x, z)| region.height(kind, x, z).unwrap())
+                .max()
+                .unwrap()
+        };
+        for kind in KINDS {
+            assert!(all(&region, kind) <= region.height_bound(kind));
+        }
+        region.set_block(BlockPos::new(3, 80, 3), block("oak_log"));
+        region.set_block(BlockPos::new(-5, 70, 20), block("short_grass"));
+        for kind in KINDS {
+            assert!(all(&region, kind) <= region.height_bound(kind));
+        }
+        assert_eq!(region.height_bound(HeightmapType::WorldSurface), 81);
     }
 
     #[test]

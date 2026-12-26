@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
-use oxide_core::{BlockPos, BlockState, RandomSource, ResourceLocation};
+use oxide_core::{BiomeId, BlockPos, BlockState, RandomSource, ResourceLocation};
 use oxide_datapack::feature::Holder;
 use oxide_datapack::feature::{ConfiguredFeature, HolderList};
 use oxide_datapack::placement::PlacedFeature as PlacedFeatureIr;
@@ -34,19 +34,22 @@ use super::end::EndFeature;
 use super::ground::GroundFeature;
 use super::nether::NetherFeature;
 use super::ore::OreFeature;
-use super::placement::{run, Modifier};
+use super::placement::{biome_gate, run, Gate, Modifier};
 use super::spring::SpringFeature;
 use super::state_provider::{StateProvider, Unsupported};
 use super::templated::{TemplateLibrary, TemplatedFeature};
 use super::tree::{FallenTreeFeature, TreeFeature};
 use super::vegetation::VegetationFeature;
 use super::water::WaterFeature;
+use crate::region::CenterBiomes;
 
 /// A placed feature: a modifier chain and the feature it leads to.
 #[derive(Debug)]
 pub struct Placed {
     pub modifiers: Vec<Modifier>,
     pub feature: Arc<Feature>,
+    /// [`biome_gate`] of `modifiers`.
+    pub biome_gate: Option<(usize, Option<(i32, i32)>)>,
 }
 
 /// A configured feature, compiled.
@@ -207,7 +210,12 @@ impl<'d> Compiler<'d> {
                 },
                 Holder::Inline(config) => Arc::new(self.feature(config)?),
             };
-            Ok(Placed { modifiers, feature })
+            let biome_gate = biome_gate(&modifiers);
+            Ok(Placed {
+                modifiers,
+                feature,
+                biome_gate,
+            })
         })();
         self.depth -= 1;
         result
@@ -381,8 +389,56 @@ pub fn place_placed(
     origin: BlockPos,
     top_feature: Option<u32>,
 ) -> bool {
+    place_gated(placed, cx, origin, top_feature, None)
+}
+
+/// [`place_placed`] for the registered feature `key`, with the center chunk's biomes already
+/// gathered (see [`DecorationRegion::center_biomes`]) for its biome gate.
+///
+/// [`DecorationRegion::center_biomes`]: crate::region::DecorationRegion::center_biomes
+pub fn place_top(
+    placed: &Placed,
+    cx: &mut FeatureContext<'_, '_, '_>,
+    origin: BlockPos,
+    key: u32,
+    center: &CenterBiomes<'_>,
+) -> bool {
+    place_gated(placed, cx, origin, Some(key), Some(center))
+}
+
+fn place_gated(
+    placed: &Placed,
+    cx: &mut FeatureContext<'_, '_, '_>,
+    origin: BlockPos,
+    top_feature: Option<u32>,
+    center: Option<&CenterBiomes<'_>>,
+) -> bool {
     let saved = std::mem::replace(&mut cx.top_feature, top_feature);
-    let result = run(&placed.modifiers, cx, origin, &placed.feature);
+    let gate = match (placed.biome_gate, top_feature) {
+        (Some((start, span)), Some(key)) => {
+            let env = cx.env;
+            let wanted = |biome: &BiomeId| env.biome_lists(biome, key);
+            let levels = match center {
+                Some(center) => center.levels(wanted),
+                None => cx.region.center_biome_levels(wanted),
+            };
+            Some(Gate {
+                remaining: placed.modifiers.len() - start,
+                columns: levels.iter().fold(0, |all, level| all | level),
+                levels,
+                span,
+                min_y: cx.region.min_y(),
+            })
+        }
+        _ => None,
+    };
+    let result = run(
+        &placed.modifiers,
+        cx,
+        origin,
+        &placed.feature,
+        gate.as_ref(),
+    );
     cx.top_feature = saved;
     result
 }
@@ -485,7 +541,7 @@ fn place_simple_block(
     cx: &mut FeatureContext<'_, '_, '_>,
 ) -> bool {
     let pos = cx.origin;
-    let state = match provider.state(cx, pos) {
+    let state = match provider.state_cow(cx, pos) {
         Ok(Some(state)) => state,
         Ok(None) => return false,
         Err(Unsupported(why)) => {
@@ -506,11 +562,11 @@ fn place_simple_block(
         .get("half")
         .is_some_and(|half| half == "lower")
     {
-        if !place_two_block_plant(cx, state, pos) {
+        if !place_two_block_plant(cx, &state, pos) {
             return false;
         }
     } else {
-        cx.region.set_block(pos, state);
+        cx.region.set_block_ref(pos, &state);
     }
     if schedule_tick {
         let block = block_in(cx.region, pos).name.clone();
@@ -522,7 +578,7 @@ fn place_simple_block(
 /// `DoublePlantBlock.placeAt`, behind `SimpleBlockFeature`'s check that the cell above is empty.
 fn place_two_block_plant(
     cx: &mut FeatureContext<'_, '_, '_>,
-    state: BlockState,
+    state: &BlockState,
     pos: BlockPos,
 ) -> bool {
     let above = BlockPos::new(pos.x, pos.y + 1, pos.z);

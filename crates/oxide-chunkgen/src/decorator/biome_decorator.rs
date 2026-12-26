@@ -25,8 +25,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use oxide_core::{BiomeId, BlockPos, WorldgenRandom};
 use oxide_datapack::Datapack;
 
-use super::context::{BlockBehaviours, Environment, FeatureContext, UnsupportedTally};
-use super::feature::{place_placed, Compiler, Placed};
+use super::context::{
+    BiomeFeatures, BlockBehaviours, Environment, FeatureContext, UnsupportedTally,
+};
+use super::feature::{place_top, Compiler, Placed};
 use super::ground::BiomeClimate;
 use super::survival::SurvivalRules;
 use crate::decorate::Decorator;
@@ -152,15 +154,12 @@ impl BiomeDecorator {
             biome_steps.insert((*biome).clone(), sorted);
         }
 
-        let biome_features = lists
-            .into_iter()
-            .map(|(biome, per_step)| {
-                (
-                    biome,
-                    per_step.into_iter().flatten().collect::<HashSet<u32>>(),
-                )
-            })
-            .collect();
+        let biome_features = BiomeFeatures::new(lists.into_iter().map(|(biome, per_step)| {
+            (
+                biome,
+                per_step.into_iter().flatten().collect::<HashSet<u32>>(),
+            )
+        }));
 
         let env = Environment {
             block_tags: datapack.block_tags.clone(),
@@ -230,6 +229,7 @@ impl Decorator for BiomeDecorator {
             .cloned()
             .collect();
 
+        let center = region.center_biomes();
         let mut tally = UnsupportedTally::default();
         let mut times: Vec<(u8, u32, u64)> = Vec::new();
         for (step, features) in self.steps.iter().enumerate() {
@@ -258,7 +258,7 @@ impl Decorator for BiomeDecorator {
                     top_feature: Some(key),
                 };
                 let timer = crate::deco_stats::Stopwatch::start();
-                place_placed(&self.placed[key as usize], &mut cx, origin, Some(key));
+                place_top(&self.placed[key as usize], &mut cx, origin, key, &center);
                 if cfg!(feature = "deco-stats") {
                     times.push((step as u8, key, timer.nanos()));
                 }

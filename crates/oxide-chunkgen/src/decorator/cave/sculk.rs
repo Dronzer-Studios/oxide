@@ -21,20 +21,30 @@
 //! export does not have. The tag is used when a pack provides it; otherwise the set is
 //! `sculk_sensor` and `sculk_shrieker`. The three sculk blockers (`sculk`, `sculk_catalyst`,
 //! `moving_piston`) are likewise named blocks, as in `multiface_growth`. Confirm both against 26.2.
+//!
+//! Every read goes through [`Info`]: what the spreader asks of a state (its name tests, tags,
+//! vein faces and facts) worked out once per [`StateKey`] per run. A vein the spreader writes is
+//! named by its faces and waterlogging and written by a pre-interned id, never built as a
+//! `BlockState` per write.
 
-use anyhow::Result;
-use oxide_core::{BlockPos, BlockState, RandomSource, ResourceLocation};
+use std::cell::Cell;
+use std::ops::Deref;
+use std::sync::OnceLock;
+
+use anyhow::{bail, Result};
+use oxide_core::{BlockPos, BlockState, FastHashSet, RandomSource, ResourceLocation};
 use oxide_datapack::cave_feature::SculkPatchConfig;
 use oxide_datapack::placement::IntProvider;
 use oxide_datapack::{BlockFact, BlockFacts};
 
 use super::support::{
-    any_fluid, can_attach_to, dist_manhattan, face_full, has, is_block, offset, relative, shuffle,
-    state_has, water_source, waterlogged, Dir,
+    dist_manhattan, face_full, has, is_block, offset, relative, shuffle, state_has, waterlogged,
+    Dir,
 };
-use crate::decorator::context::{block_in, FeatureContext};
+use crate::decorator::context::{block_in, FeatureContext, VOID_AIR};
 use crate::decorator::provider::sample_int;
 use crate::decorator::state_provider::state_from_spec;
+use crate::region::StateKey;
 
 const GROWTH_SPAWN_COST: i32 = 50;
 const NO_GROWTH_RADIUS: i32 = 1;
@@ -64,8 +74,45 @@ struct Cursor {
     charge: i32,
     update_delay: i32,
     decay_delay: i32,
-    facings: Option<Vec<Dir>>,
+    /// The faces of the vein or sculk the cursor last moved onto, as a face mask.
+    facings: Option<u8>,
 }
+
+/// `ChargeCursor.NON_CORNER_NEIGHBOURS` in `BlockPos.betweenClosed` order: x fastest, then y,
+/// then z.
+const NON_CORNER_NEIGHBOURS: [(i32, i32, i32); 18] = {
+    let mut offsets = [(0, 0, 0); 18];
+    let mut n = 0;
+    let mut z = -1;
+    while z <= 1 {
+        let mut y = -1;
+        while y <= 1 {
+            let mut x = -1;
+            while x <= 1 {
+                if (x == 0 || y == 0 || z == 0) && !(x == 0 && y == 0 && z == 0) {
+                    offsets[n] = (x, y, z);
+                    n += 1;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        z += 1;
+    }
+    assert!(n == 18);
+    offsets
+};
+
+/// The properties a sculk vein has: its six faces and `waterlogged`.
+const VEIN_KEYS: [&str; 7] = [
+    "down",
+    "up",
+    "north",
+    "south",
+    "west",
+    "east",
+    "waterlogged",
+];
 
 #[derive(Debug)]
 pub struct SculkPatchFeature {
@@ -77,10 +124,14 @@ pub struct SculkPatchFeature {
     extra_rare_growths: IntProvider,
     catalyst_chance: f32,
     sculk: BlockState,
+    /// The default vein: every key of [`VEIN_KEYS`] and nothing else, all `false`.
     vein: BlockState,
+    /// Per vein named by its faces and waterlogging (as `Ids::veins`), its state, built on
+    /// first use and kept from run to run.
+    veins: Box<[OnceLock<BlockState>]>,
     catalyst: BlockState,
-    shrieker: BlockState,
-    sensor: BlockState,
+    /// `shrieker` and `sensor`, then each waterlogged when it has the property.
+    growths: [(BlockState, Option<BlockState>); 2],
     water: BlockState,
     air: BlockState,
 }
@@ -107,6 +158,23 @@ impl SculkPatchFeature {
         if !in_range {
             return Ok(None);
         }
+        let vein = default_of("sculk_vein", facts)?;
+        // Writes name a vein by its faces and waterlogging alone, which holds when the default
+        // vein has exactly those properties, all off.
+        if vein.properties.len() != VEIN_KEYS.len()
+            || !VEIN_KEYS
+                .iter()
+                .all(|key| vein.properties.get(*key).is_some_and(|v| v == "false"))
+        {
+            bail!("unexpected default sculk vein {vein}");
+        }
+        let growth = |state: BlockState| {
+            let wet = state
+                .properties
+                .contains_key("waterlogged")
+                .then(|| waterlogged(state.clone(), true));
+            (state, wet)
+        };
         Ok(Some(Self {
             charge_count: config.charge_count,
             amount_per_charge: config.amount_per_charge,
@@ -116,13 +184,46 @@ impl SculkPatchFeature {
             extra_rare_growths: config.extra_rare_growths.clone(),
             catalyst_chance: config.catalyst_chance,
             sculk: default_of("sculk", facts)?,
-            vein: default_of("sculk_vein", facts)?,
+            vein,
+            veins: (0..128).map(|_| OnceLock::new()).collect(),
             catalyst: default_of("sculk_catalyst", facts)?,
-            shrieker: default_of("sculk_shrieker", facts)?.with_property("can_summon", "true"),
-            sensor: default_of("sculk_sensor", facts)?,
+            growths: [
+                growth(default_of("sculk_shrieker", facts)?.with_property("can_summon", "true")),
+                growth(default_of("sculk_sensor", facts)?),
+            ],
             water: default_of("water", facts)?,
             air: default_of("air", facts)?,
         }))
+    }
+
+    /// `SculkPatchFeature.place`.
+    pub fn place(&self, cx: &mut FeatureContext<'_, '_, '_>) -> bool {
+        let origin = cx.origin;
+        if !self.can_spread_from(cx, origin) {
+            return false;
+        }
+        let tags = &cx.env.block_tags;
+        let tag = |path: &str| tags.get(&ResourceLocation::minecraft(path));
+        let mut spreader = Spreader {
+            feature: self,
+            fire: tag("fire"),
+            replaceable: tag("sculk_replaceable"),
+            replaceable_world_gen: tag("sculk_replaceable_world_gen"),
+            inhibitors: tag("sculk_growth_inhibitors"),
+            infos: (0..INFO_SLOTS).map(|_| Cell::new(None)).collect(),
+            outside: Info::default(),
+            ids: Ids::default(),
+            seen: Seen::take(origin),
+        };
+        let void = spreader.describe(cx.region.facts(), &VOID_AIR);
+        spreader.outside = Info {
+            names: void.names | I_OUTSIDE,
+            is: 0,
+            fact_in: void.fact_in,
+        };
+        let placed = spreader.place(cx);
+        spreader.seen.give_back();
+        placed
     }
 
     fn behaviour(&self, state: &BlockState) -> Behaviour {
@@ -135,8 +236,516 @@ impl SculkPatchFeature {
         }
     }
 
-    fn is_vein(&self, state: &BlockState) -> bool {
-        state.name == self.vein.name
+    /// `SculkPatchFeature.canSpreadFrom`.
+    fn can_spread_from(&self, cx: &mut FeatureContext<'_, '_, '_>, origin: BlockPos) -> bool {
+        let start = block_in(cx.region, origin);
+        if self.behaviour(start) != Behaviour::Default {
+            return true;
+        }
+        let water_source_block =
+            is_block(start, "water") && state_has(cx, start, BlockFact::FluidSource);
+        if !state_has(cx, start, BlockFact::Air) && !water_source_block {
+            return false;
+        }
+        Dir::ALL
+            .into_iter()
+            .any(|direction| has(cx, relative(origin, direction, 1), BlockFact::FullCollision))
+    }
+}
+
+// What the spreader knows of a state, as `Info::names` keeps it.
+/// Set on every `Info` read from the region; a `Near` slot without it is unread.
+const I_READ: u32 = 1 << 0;
+/// Outside the region's window, where the block is `void_air`.
+const I_OUTSIDE: u32 = 1 << 1;
+const I_SCULK: u32 = 1 << 2;
+const I_VEIN: u32 = 1 << 3;
+/// A vein with exactly the default vein's properties, each `true` or `false`: its faces and
+/// waterlogging name it.
+const I_CANONICAL: u32 = 1 << 4;
+/// `sculk`, `sculk_catalyst` or `moving_piston`: what a vein may not spread against.
+const I_BLOCKER: u32 = 1 << 5;
+/// `minecraft:water`, whatever its properties.
+const I_WATER: u32 = 1 << 6;
+const I_FIRE: u32 = 1 << 7;
+const I_REPLACEABLE: u32 = 1 << 8;
+const I_REPLACEABLE_WORLD_GEN: u32 = 1 << 9;
+const I_INHIBITOR: u32 = 1 << 10;
+const I_WATERLOGGED: u32 = 1 << 11;
+/// The six faces set (`<face>=true`), bit `i` for `Dir::ALL[i]`.
+const I_FACE_SHIFT: u32 = 12;
+
+/// Direct-mapped `Info` slots per run.
+const INFO_SLOTS: usize = 256;
+
+/// The `Info` slot of `key`. `StateKey::slot` keeps a terrain key's section and palette entry
+/// in separate bits, but its low bits overlap them (a section's later entries share slots with
+/// the next section's first ones); a multiplicative mix spreads them over the slots.
+fn info_slot(key: StateKey) -> usize {
+    ((key.slot() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize & (INFO_SLOTS - 1)
+}
+
+/// Half the edge of the cube around a run's origin whose blocks [`Seen`] remembers: every
+/// cursor stays within 12 blocks of the origin across, and reads a few blocks round it.
+const SEEN_HALF: i32 = 16;
+/// `log2` of the cube's edge, `2 * SEEN_HALF`.
+const SEEN_BITS: u32 = 6 - 1;
+
+/// The `Info` of each block one run has read in the cube round its origin, until the run writes
+/// there. The run is the only writer while it lasts, and it forgets each block it writes, so a
+/// remembered `Info` is the block's. The cells are kept per thread from run to run, each stamped
+/// with its run, so a run starts with nothing remembered without clearing them.
+struct Seen {
+    origin: BlockPos,
+    /// This run's stamp; never 0, which marks a forgotten cell.
+    run: u32,
+    cells: Box<[Cell<(u32, Info)>]>,
+}
+
+thread_local! {
+    static SEEN: Cell<Option<Seen>> = const { Cell::new(None) };
+}
+
+impl Seen {
+    /// The thread's cells, for a new run round `origin`.
+    fn take(origin: BlockPos) -> Self {
+        let mut seen = SEEN.with(Cell::take).unwrap_or_else(|| Seen {
+            origin,
+            run: 0,
+            cells: (0..1 << (3 * SEEN_BITS))
+                .map(|_| Cell::new((0, Info::default())))
+                .collect(),
+        });
+        seen.origin = origin;
+        seen.run = seen.run.wrapping_add(1);
+        if seen.run == 0 {
+            for cell in seen.cells.iter() {
+                cell.set((0, Info::default()));
+            }
+            seen.run = 1;
+        }
+        seen
+    }
+
+    fn give_back(self) {
+        SEEN.with(|seen| seen.set(Some(self)));
+    }
+
+    fn index(&self, pos: BlockPos) -> Option<usize> {
+        let at = |c: i32, o: i32| c.wrapping_sub(o).wrapping_add(SEEN_HALF) as u32;
+        let (x, y, z) = (
+            at(pos.x, self.origin.x),
+            at(pos.y, self.origin.y),
+            at(pos.z, self.origin.z),
+        );
+        ((x | y | z) >> SEEN_BITS == 0)
+            .then_some((y << (2 * SEEN_BITS) | z << SEEN_BITS | x) as usize)
+    }
+
+    fn get(&self, index: usize) -> Option<Info> {
+        let (run, info) = self.cells[index].get();
+        (run == self.run).then_some(info)
+    }
+
+    fn set(&self, index: usize, info: Info) {
+        self.cells[index].set((self.run, info));
+    }
+
+    fn forget(&self, pos: BlockPos) {
+        if let Some(index) = self.index(pos) {
+            self.cells[index].set((0, Info::default()));
+        }
+    }
+}
+
+/// One block as the spreader reads it.
+#[derive(Clone, Copy, Default)]
+struct Info {
+    names: u32,
+    /// `BlockFact` bits as `region.is` answers them: none outside the window.
+    is: u32,
+    /// `BlockFact` bits as `fact_in` answers them: `void_air`'s outside the window.
+    fact_in: u32,
+}
+
+impl Info {
+    fn has(self, bit: u32) -> bool {
+        self.names & bit != 0
+    }
+
+    fn faces(self) -> u8 {
+        (self.names >> I_FACE_SHIFT) as u8 & 0x3f
+    }
+
+    fn has_face(self, face: Dir) -> bool {
+        self.faces() & face_bit(face) != 0
+    }
+
+    fn is(self, fact: BlockFact) -> bool {
+        self.is & fact as u32 != 0
+    }
+
+    fn fact_in(self, fact: BlockFact) -> bool {
+        self.fact_in & fact as u32 != 0
+    }
+
+    fn any_fluid(self) -> bool {
+        self.fact_in(BlockFact::Water) || self.fact_in(BlockFact::Lava)
+    }
+
+    fn behaviour(self) -> Behaviour {
+        if self.has(I_SCULK) {
+            Behaviour::Sculk
+        } else if self.has(I_VEIN) {
+            Behaviour::Vein
+        } else {
+            Behaviour::Default
+        }
+    }
+}
+
+/// A block the cursor read and may write back changed later: a vein that is not canonical
+/// keeps its state, which the writes then derive from as vanilla does.
+struct Read {
+    info: Info,
+    state: Option<BlockState>,
+}
+
+/// What a spread writes: a pre-interned id, or (for a vein that is not canonical) a state.
+enum Placement {
+    Id(u32),
+    State(BlockState),
+}
+
+const NO_ID: u32 = u32::MAX;
+
+/// Region ids of the states the spreader writes, interned on first use.
+struct Ids {
+    sculk: Cell<u32>,
+    water: Cell<u32>,
+    air: Cell<u32>,
+    /// Per growth (as `SculkPatchFeature::growths`), dry then waterlogged.
+    growths: [[Cell<u32>; 2]; 2],
+    /// Per vein: face mask, plus 64 when waterlogged.
+    veins: [Cell<u32>; 128],
+}
+
+impl Default for Ids {
+    fn default() -> Self {
+        let none = || Cell::new(NO_ID);
+        Self {
+            sculk: none(),
+            water: none(),
+            air: none(),
+            growths: std::array::from_fn(|_| std::array::from_fn(|_| none())),
+            veins: std::array::from_fn(|_| none()),
+        }
+    }
+}
+
+fn face_index(face: Dir) -> usize {
+    match face {
+        Dir::Down => 0,
+        Dir::Up => 1,
+        Dir::North => 2,
+        Dir::South => 3,
+        Dir::West => 4,
+        Dir::East => 5,
+    }
+}
+
+fn face_bit(face: Dir) -> u8 {
+    1 << face_index(face)
+}
+
+/// A block state already described, by its key.
+type InfoSlot = Cell<Option<(StateKey, Info)>>;
+
+/// One `place` call's view of the feature: the block tags it tests, resolved once rather than
+/// looked up by a freshly built id on every test, and what it has read of each state.
+struct Spreader<'s, 'e> {
+    feature: &'s SculkPatchFeature,
+    fire: Option<&'e FastHashSet<ResourceLocation>>,
+    replaceable: Option<&'e FastHashSet<ResourceLocation>>,
+    replaceable_world_gen: Option<&'e FastHashSet<ResourceLocation>>,
+    /// `None` when the pack has no `sculk_growth_inhibitors` tag (see the module doc).
+    inhibitors: Option<&'e FastHashSet<ResourceLocation>>,
+    /// Per `StateKey::slot`, the last state described there.
+    infos: Box<[InfoSlot]>,
+    /// The `Info` outside the window.
+    outside: Info,
+    ids: Ids,
+    seen: Seen,
+}
+
+impl Deref for Spreader<'_, '_> {
+    type Target = SculkPatchFeature;
+
+    fn deref(&self) -> &SculkPatchFeature {
+        self.feature
+    }
+}
+
+/// A block of the 3x3x3 around the source of one spread: `(z + 1) * 9 + (y + 1) * 3 + (x + 1)`
+/// for its offset `(x, y, z)`, each coordinate in `-1..=1`.
+type Local = usize;
+
+const SOURCE: Local = 13;
+
+/// Per face index (as `Dir::ALL`), the change in [`Local`] one step that way.
+const STEP: [isize; 6] = [-3, 3, -9, 9, -1, 1];
+
+/// The face index of the opposite face: `Dir::ALL` lists each face next to its opposite.
+const fn opposite(face: usize) -> usize {
+    face ^ 1
+}
+
+fn step(at: Local, face: usize) -> Local {
+    at.wrapping_add_signed(STEP[face])
+}
+
+/// The offset `(x, y, z)` of a [`Local`].
+const fn coords(at: Local) -> [i32; 3] {
+    let at = at as i32;
+    [at % 3 - 1, at / 3 % 3 - 1, at / 9 - 1]
+}
+
+/// [`coords`] per [`Local`].
+const COORDS: [[i32; 3]; 27] = {
+    let mut table = [[0; 3]; 27];
+    let mut at = 0;
+    while at < 27 {
+        table[at] = coords(at);
+        at += 1;
+    }
+    table
+};
+
+/// Per [`Local`], its Manhattan distance from the source.
+const MANHATTAN: [u8; 27] = {
+    let mut table = [0; 27];
+    let mut at = 0;
+    while at < 27 {
+        let [x, y, z] = coords(at);
+        table[at] = (x.abs() + y.abs() + z.abs()) as u8;
+        at += 1;
+    }
+    table
+};
+
+/// Every `(face, direction)` pair `spread_all` walks, faces then directions in `Dir::ALL`
+/// order, each pair on two different axes.
+const PAIRS: [(usize, usize); 24] = {
+    let mut pairs = [(0, 0); 24];
+    let mut n = 0;
+    let mut face = 0;
+    while face < 6 {
+        let mut direction = 0;
+        while direction < 6 {
+            if direction >> 1 != face >> 1 {
+                pairs[n] = (face, direction);
+                n += 1;
+            }
+            direction += 1;
+        }
+        face += 1;
+    }
+    pairs
+};
+
+/// The 3x3x3 blocks around the source of one `spread_all`, read from the region as first
+/// asked. Every block a spread looks at -- its targets, what they spread against, the faces they
+/// attach to -- is the source, a face neighbour or an edge neighbour, and the spread itself is
+/// the only writer while it runs; it forgets the block it writes.
+struct Near {
+    source: BlockPos,
+    slots: [Info; 27],
+    /// Bumped on every write, so an answer worked out before it is known to be stale.
+    writes: u32,
+    /// Bumped on every unknown-shape record, so an answer that recorded one is never reused.
+    records: u32,
+}
+
+impl Near {
+    fn new(source: BlockPos) -> Self {
+        Self {
+            source,
+            slots: [Info::default(); 27],
+            writes: 0,
+            records: 0,
+        }
+    }
+
+    fn pos(&self, at: Local) -> BlockPos {
+        let [x, y, z] = COORDS[at];
+        offset(self.source, x, y, z)
+    }
+
+    fn forget(&mut self, at: Local) {
+        self.slots[at] = Info::default();
+        self.writes += 1;
+    }
+
+    fn get(
+        &mut self,
+        spreader: &Spreader<'_, '_>,
+        cx: &FeatureContext<'_, '_, '_>,
+        at: Local,
+    ) -> Info {
+        if !self.slots[at].has(I_READ) {
+            self.slots[at] = spreader.info(cx, self.pos(at));
+        }
+        self.slots[at]
+    }
+}
+
+impl Spreader<'_, '_> {
+    fn member(tag: Option<&FastHashSet<ResourceLocation>>, state: &BlockState) -> bool {
+        tag.is_some_and(|members| members.contains(&state.name))
+    }
+
+    /// Whether `state` counts toward the cap on nearby sensors and shriekers.
+    fn is_inhibitor(&self, state: &BlockState) -> bool {
+        match self.inhibitors {
+            Some(members) => members.contains(&state.name),
+            None => state.name == self.growths[1].0.name || is_block(state, "sculk_shrieker"),
+        }
+    }
+
+    /// Everything the spreader asks of `state`, worked out from scratch.
+    fn describe(&self, facts: &BlockFacts, state: &BlockState) -> Info {
+        let mut names = I_READ;
+        if state.name == self.sculk.name {
+            names |= I_SCULK;
+        }
+        if state.name == self.vein.name {
+            names |= I_VEIN;
+            let canonical = state.properties.len() == VEIN_KEYS.len()
+                && VEIN_KEYS.iter().all(|key| {
+                    state
+                        .properties
+                        .get(*key)
+                        .is_some_and(|v| v == "true" || v == "false")
+                });
+            if canonical {
+                names |= I_CANONICAL;
+            }
+        }
+        if ["sculk", "sculk_catalyst", "moving_piston"]
+            .iter()
+            .any(|blocker| is_block(state, blocker))
+        {
+            names |= I_BLOCKER;
+        }
+        if is_block(state, "water") {
+            names |= I_WATER;
+        }
+        for (tag, bit) in [
+            (self.fire, I_FIRE),
+            (self.replaceable, I_REPLACEABLE),
+            (self.replaceable_world_gen, I_REPLACEABLE_WORLD_GEN),
+        ] {
+            if Self::member(tag, state) {
+                names |= bit;
+            }
+        }
+        if self.is_inhibitor(state) {
+            names |= I_INHIBITOR;
+        }
+        let set = |key: &str| state.properties.get(key).is_some_and(|v| v == "true");
+        if set("waterlogged") {
+            names |= I_WATERLOGGED;
+        }
+        for (i, face) in Dir::ALL.into_iter().enumerate() {
+            if set(face.name()) {
+                names |= 1 << (I_FACE_SHIFT + i as u32);
+            }
+        }
+        let bits = facts.bits(state);
+        Info {
+            names,
+            is: bits,
+            fact_in: bits,
+        }
+    }
+
+    /// The block at `pos`, remembered by [`Seen`] near the origin.
+    fn info(&self, cx: &FeatureContext<'_, '_, '_>, pos: BlockPos) -> Info {
+        let Some(index) = self.seen.index(pos) else {
+            return self.region_info(cx, pos);
+        };
+        if let Some(info) = self.seen.get(index) {
+            return info;
+        }
+        let info = self.region_info(cx, pos);
+        self.seen.set(index, info);
+        info
+    }
+
+    /// The block at `pos` read from the region, described once per state key.
+    fn region_info(&self, cx: &FeatureContext<'_, '_, '_>, pos: BlockPos) -> Info {
+        let Some((key, state)) = cx.region.block_keyed(pos) else {
+            return self.outside;
+        };
+        let slot = &self.infos[info_slot(key)];
+        if let Some((known, info)) = slot.get() {
+            if known == key {
+                return info;
+            }
+        }
+        let info = self.describe(cx.region.facts(), state);
+        slot.set(Some((key, info)));
+        info
+    }
+
+    /// [`Self::info`], keeping the state of a vein that is not canonical.
+    fn read(&self, cx: &FeatureContext<'_, '_, '_>, pos: BlockPos) -> Read {
+        let info = self.info(cx, pos);
+        let state =
+            (info.has(I_VEIN) && !info.has(I_CANONICAL)).then(|| block_in(cx.region, pos).clone());
+        Read { info, state }
+    }
+
+    fn id(cx: &mut FeatureContext<'_, '_, '_>, slot: &Cell<u32>, state: &BlockState) -> u32 {
+        let id = slot.get();
+        if id != NO_ID {
+            return id;
+        }
+        let id = cx.region.intern(state);
+        slot.set(id);
+        id
+    }
+
+    /// The default vein with the faces in `faces` set, waterlogged if `wet`.
+    fn vein_id(&self, cx: &mut FeatureContext<'_, '_, '_>, faces: u8, wet: bool) -> u32 {
+        let index = usize::from(faces) | usize::from(wet) << 6;
+        let slot = &self.ids.veins[index];
+        if slot.get() != NO_ID {
+            return slot.get();
+        }
+        let state = self.veins[index].get_or_init(|| {
+            let mut state = self.vein.clone();
+            for face in Dir::ALL {
+                if faces & face_bit(face) != 0 {
+                    state = Self::with_face(state, face, true);
+                }
+            }
+            if wet {
+                state = waterlogged(state, true);
+            }
+            state
+        });
+        Self::id(cx, slot, state)
+    }
+
+    fn write_id(&self, cx: &mut FeatureContext<'_, '_, '_>, pos: BlockPos, id: u32) -> bool {
+        self.seen.forget(pos);
+        cx.region.set_block_id(pos, id)
+    }
+
+    fn write(&self, cx: &mut FeatureContext<'_, '_, '_>, pos: BlockPos, state: BlockState) -> bool {
+        self.seen.forget(pos);
+        cx.region.set_block(pos, state)
     }
 
     fn has_face(state: &BlockState, face: Dir) -> bool {
@@ -150,26 +759,9 @@ impl SculkPatchFeature {
         state.with_property(face.name(), value.to_string())
     }
 
-    fn state_at(cx: &FeatureContext<'_, '_, '_>, pos: BlockPos) -> BlockState {
-        block_in(cx.region, pos).clone()
-    }
-
-    fn write(cx: &mut FeatureContext<'_, '_, '_>, pos: BlockPos, state: BlockState) -> bool {
-        cx.region.set_block(pos, state)
-    }
-
-    fn in_tag(cx: &FeatureContext<'_, '_, '_>, tag: &str, state: &BlockState) -> bool {
-        cx.env
-            .block_tags
-            .contains(&ResourceLocation::minecraft(tag), &state.name)
-    }
-
     /// `SculkPatchFeature.place`.
-    pub fn place(&self, cx: &mut FeatureContext<'_, '_, '_>) -> bool {
+    fn place(&self, cx: &mut FeatureContext<'_, '_, '_>) -> bool {
         let origin = cx.origin;
-        if !self.can_spread_from(cx, origin) {
-            return false;
-        }
         let mut cursors: Vec<Cursor> = Vec::new();
         for round in 0..self.spread_rounds + self.growth_rounds {
             for _ in 0..self.charge_count {
@@ -204,7 +796,8 @@ impl SculkPatchFeature {
         if cx.random.next_float() <= self.catalyst_chance
             && has(cx, below, BlockFact::FullCollision)
         {
-            Self::write(cx, origin, self.catalyst.clone());
+            self.seen.forget(origin);
+            cx.region.set_block_ref(origin, &self.catalyst);
         }
         let extra = sample_int(&self.extra_rare_growths, cx.random);
         for _ in 0..extra {
@@ -213,25 +806,10 @@ impl SculkPatchFeature {
             let pos = offset(origin, dx, 0, dz);
             let below = offset(pos, 0, -1, 0);
             if has(cx, pos, BlockFact::Air) && face_full(cx, below, Dir::Up, false) {
-                Self::write(cx, pos, self.shrieker.clone());
+                self.seen.forget(pos);
+                cx.region.set_block_ref(pos, &self.growths[0].0);
             }
         }
-    }
-
-    /// `SculkPatchFeature.canSpreadFrom`.
-    fn can_spread_from(&self, cx: &mut FeatureContext<'_, '_, '_>, origin: BlockPos) -> bool {
-        let start = Self::state_at(cx, origin);
-        if self.behaviour(&start) != Behaviour::Default {
-            return true;
-        }
-        let water_source_block =
-            is_block(&start, "water") && state_has(cx, &start, BlockFact::FluidSource);
-        if !state_has(cx, &start, BlockFact::Air) && !water_source_block {
-            return false;
-        }
-        Dir::ALL
-            .into_iter()
-            .any(|direction| has(cx, relative(origin, direction, 1), BlockFact::FullCollision))
     }
 
     /// `SculkSpreader.updateCursors`.
@@ -242,10 +820,10 @@ impl SculkPatchFeature {
         cursors: Vec<Cursor>,
         spread_veins: bool,
     ) -> Vec<Cursor> {
-        let mut processed: Vec<Cursor> = Vec::new();
-        // The mergeable cursor charge per position, as an index into `processed`.
-        let mut mergeable: Vec<(BlockPos, usize, i32)> = Vec::new();
-        for mut cursor in cursors {
+        let mut cursors = cursors;
+        // World generation never merges cursors, so vanilla's map of mergeable cursors per
+        // position is never read: the cursors that keep charge go on in their order.
+        cursors.retain_mut(|cursor| {
             let distance = [
                 cursor.pos.x.wrapping_sub(origin.x),
                 cursor.pos.y.wrapping_sub(origin.y),
@@ -256,27 +834,12 @@ impl SculkPatchFeature {
             .max()
             .unwrap_or(0);
             if distance > 1024 {
-                continue;
+                return false;
             }
-            self.update(cx, origin, &mut cursor, spread_veins);
-            if cursor.charge <= 0 {
-                continue;
-            }
-            match mergeable.iter_mut().find(|(pos, _, _)| *pos == cursor.pos) {
-                None => {
-                    mergeable.push((cursor.pos, processed.len(), cursor.charge));
-                    processed.push(cursor);
-                }
-                Some(entry) => {
-                    // World generation never merges cursors.
-                    if cursor.charge < entry.2 {
-                        *entry = (cursor.pos, processed.len(), cursor.charge);
-                    }
-                    processed.push(cursor);
-                }
-            }
-        }
-        processed
+            self.update(cx, origin, cursor, spread_veins);
+            cursor.charge > 0
+        });
+        cursors
     }
 
     /// `ChargeCursor.update`.
@@ -294,45 +857,34 @@ impl SculkPatchFeature {
             cursor.update_delay -= 1;
             return;
         }
-        let mut state = Self::state_at(cx, cursor.pos);
-        let mut behaviour = self.behaviour(&state);
+        let mut here = self.read(cx, cursor.pos);
+        let mut behaviour = here.info.behaviour();
         if spread_veins
-            && self.attempt_spread_vein(
-                cx,
-                behaviour,
-                cursor.pos,
-                &state,
-                cursor.facings.as_deref(),
-            )
+            && self.attempt_spread_vein(cx, behaviour, cursor.pos, here.info, cursor.facings)
             && behaviour != Behaviour::Sculk
         {
-            state = Self::state_at(cx, cursor.pos);
-            behaviour = self.behaviour(&state);
+            here = self.read(cx, cursor.pos);
+            behaviour = here.info.behaviour();
         }
         cursor.charge = self.attempt_use_charge(cx, origin, behaviour, cursor, spread_veins);
         if cursor.charge <= 0 {
-            self.on_discharged(cx, behaviour, &state, cursor.pos);
+            self.on_discharged(cx, behaviour, &here, cursor.pos);
             return;
         }
         match self.valid_movement(cx, cursor.pos, origin) {
             Some(target) => {
-                self.on_discharged(cx, behaviour, &state, cursor.pos);
+                self.on_discharged(cx, behaviour, &here, cursor.pos);
                 cursor.pos = target;
-                state = Self::state_at(cx, target);
             }
             None => {
-                self.on_discharged(cx, behaviour, &state, cursor.pos);
+                self.on_discharged(cx, behaviour, &here, cursor.pos);
                 cursor.charge = 0;
                 return;
             }
         }
-        if self.behaviour(&state) != Behaviour::Default {
-            cursor.facings = Some(
-                Dir::ALL
-                    .into_iter()
-                    .filter(|face| Self::has_face(&state, *face))
-                    .collect(),
-            );
+        let arrived = self.info(cx, cursor.pos);
+        if arrived.behaviour() != Behaviour::Default {
+            cursor.facings = Some(arrived.faces());
         }
         cursor.decay_delay = match behaviour {
             Behaviour::Default => (cursor.decay_delay - 1).max(0),
@@ -347,25 +899,28 @@ impl SculkPatchFeature {
         cx: &mut FeatureContext<'_, '_, '_>,
         behaviour: Behaviour,
         pos: BlockPos,
-        state: &BlockState,
-        facings: Option<&[Dir]>,
+        here: Info,
+        facings: Option<u8>,
     ) -> bool {
+        let source = here.has(I_VEIN).then(|| here.faces());
+        // `here` is the block at `pos`: nothing has written since the cursor read it.
         if behaviour == Behaviour::Default {
             match facings {
                 None => {
-                    let current = Self::state_at(cx, pos);
-                    return self.spread_all(cx, &current, pos, &[Spread::SamePosition]) > 0;
+                    return self.spread_all(cx, source, pos, &[Spread::SamePosition]) > 0;
                 }
-                Some(faces) if !faces.is_empty() => {
-                    if !state_has(cx, state, BlockFact::Air) && !water_source(cx, state) {
+                Some(faces) if faces != 0 => {
+                    let water_source_here =
+                        here.fact_in(BlockFact::Water) && here.fact_in(BlockFact::FluidSource);
+                    if !here.fact_in(BlockFact::Air) && !water_source_here {
                         return false;
                     }
-                    return self.regrow(cx, pos, state, faces);
+                    return self.regrow(cx, pos, here, faces);
                 }
                 Some(_) => {}
             }
         }
-        self.spread_all(cx, state, pos, &ALL_SPREADS) > 0
+        self.spread_all(cx, source, pos, &ALL_SPREADS) > 0
     }
 
     /// `SculkVeinBlock.regrow`.
@@ -373,158 +928,254 @@ impl SculkPatchFeature {
         &self,
         cx: &mut FeatureContext<'_, '_, '_>,
         pos: BlockPos,
-        existing: &BlockState,
-        faces: &[Dir],
+        here: Info,
+        faces: u8,
     ) -> bool {
-        let mut state = self.vein.clone();
-        let mut any = false;
-        for &face in faces {
-            if can_attach_to(cx, pos, face) {
-                state = Self::with_face(state, face, true);
-                any = true;
+        let mut attached = 0;
+        for face in Dir::ALL {
+            if faces & face_bit(face) != 0 && self.can_attach_to(cx, pos, face) {
+                attached |= face_bit(face);
             }
         }
-        if !any {
+        if attached == 0 {
             return false;
         }
-        if any_fluid(cx, existing) {
-            state = waterlogged(state, true);
-        }
-        Self::write(cx, pos, state);
+        // The block at `pos` is still the one the cursor read.
+        let id = self.vein_id(cx, attached, here.any_fluid());
+        self.write_id(cx, pos, id);
         true
     }
 
-    /// `MultifaceSpreader.spreadAll` with the sculk vein spreader's configuration.
+    /// `support::face_full` for `info` where its shape is known: `None` for a side face of a
+    /// block neither empty nor a full cube, which `face_full` records as unsupported and fails.
+    fn face_full_known(info: Info, face: Dir, collision: bool) -> Option<bool> {
+        match face {
+            Dir::Up | Dir::Down => {
+                let sturdy = if face == Dir::Up {
+                    BlockFact::SturdyTop
+                } else {
+                    BlockFact::SturdyBottom
+                };
+                Some(info.is(sturdy) || (collision && info.is(BlockFact::FullCollision)))
+            }
+            _ => {
+                if info.is(BlockFact::Air) || info.is(BlockFact::NoCollision) {
+                    return Some(false);
+                }
+                if info.is(BlockFact::FullCollision) {
+                    return Some(collision || info.is(BlockFact::SturdyTop));
+                }
+                None
+            }
+        }
+    }
+
+    /// The unsupported-shape record of `face_full` for the block at `pos`.
+    fn record_shape(cx: &mut FeatureContext<'_, '_, '_>, pos: BlockPos) {
+        if crate::decorator::context::sides_never_full(block_in(cx.region, pos))
+            || crate::decorator::context::fact_at(cx, pos, BlockFact::NoCollision)
+        {
+            return;
+        }
+        let name = block_in(cx.region, pos).name.to_string();
+        cx.unsupported.record("shape", &name);
+    }
+
+    /// `support::face_full` for `info`, the block at `pos`.
+    fn face_full_of(
+        cx: &mut FeatureContext<'_, '_, '_>,
+        info: Info,
+        pos: BlockPos,
+        face: Dir,
+        collision: bool,
+    ) -> bool {
+        Self::face_full_known(info, face, collision).unwrap_or_else(|| {
+            Self::record_shape(cx, pos);
+            false
+        })
+    }
+
+    /// `support::face_full` for the block at `pos`.
+    fn face_full(
+        &self,
+        cx: &mut FeatureContext<'_, '_, '_>,
+        pos: BlockPos,
+        face: Dir,
+        collision: bool,
+    ) -> bool {
+        let info = self.info(cx, pos);
+        Self::face_full_of(cx, info, pos, face, collision)
+    }
+
+    /// `MultifaceBlock.canAttachTo` for the block at `pos` looking at `direction`.
+    fn can_attach_to(
+        &self,
+        cx: &mut FeatureContext<'_, '_, '_>,
+        pos: BlockPos,
+        direction: Dir,
+    ) -> bool {
+        self.face_full(cx, relative(pos, direction, 1), direction.opposite(), true)
+    }
+
+    /// `MultifaceSpreader.spreadAll` with the sculk vein spreader's configuration, from a vein
+    /// with faces `source`, or from another block when `None`. The blocks around it are read
+    /// through one [`Near`].
+    ///
+    /// Every test reads blocks only through `near`, and only this spread writes while it runs,
+    /// so a failed same-position test stays failed until the next write: it is looked up rather
+    /// than worked out again, unless working it out recorded an unknown shape, which vanilla
+    /// would record again.
     fn spread_all(
         &self,
         cx: &mut FeatureContext<'_, '_, '_>,
-        state: &BlockState,
+        source: Option<u8>,
         pos: BlockPos,
         types: &[Spread],
     ) -> i64 {
-        let other_source = !self.is_vein(state);
+        let other_source = source.is_none();
+        let faces = source.unwrap_or(0);
+        let mut near = Near::new(pos);
+        // Per direction, `near.writes + 1` when the same-position spread that way failed at
+        // that count of writes, with no record.
+        let mut same_position_failed = [0u32; 6];
         let mut count = 0;
-        for face in Dir::ALL {
-            if !(other_source || Self::has_face(state, face)) {
+        for (face, direction) in PAIRS {
+            let on_face = faces & 1 << face != 0;
+            if !(other_source || (on_face && faces & 1 << direction == 0)) {
                 continue;
             }
-            for direction in Dir::ALL {
-                if direction.axis() == face.axis() {
-                    continue;
-                }
-                if !(other_source
-                    || (Self::has_face(state, face) && !Self::has_face(state, direction)))
-                {
-                    continue;
-                }
-                let mut target = None;
-                for kind in types {
-                    let candidate = match kind {
-                        Spread::SamePosition => (pos, direction),
-                        Spread::SamePlane => (relative(pos, direction, 1), face),
-                        Spread::WrapAround => (
-                            relative(relative(pos, direction, 1), face, 1),
-                            direction.opposite(),
-                        ),
-                    };
-                    if self.can_spread_into(cx, pos, candidate.0, candidate.1) {
-                        target = Some(candidate);
-                        break;
+            let mut target = None;
+            for kind in types {
+                let candidate = match kind {
+                    Spread::SamePosition => {
+                        if same_position_failed[direction] == near.writes + 1 {
+                            continue;
+                        }
+                        let records = near.records;
+                        if self.can_spread_into(cx, &mut near, SOURCE, direction) {
+                            target = Some((SOURCE, direction));
+                            break;
+                        }
+                        if near.records == records {
+                            same_position_failed[direction] = near.writes + 1;
+                        }
+                        continue;
                     }
-                }
-                let Some((target, face_to)) = target else {
-                    continue;
+                    Spread::SamePlane => (step(SOURCE, direction), face),
+                    Spread::WrapAround => {
+                        (step(step(SOURCE, direction), face), opposite(direction))
+                    }
                 };
-                let old = Self::state_at(cx, target);
-                let Some(new) = self.state_for_placement(cx, &old, target, face_to) else {
-                    continue;
-                };
-                // `SpreadConfig.placeBlock` with `postProcess` = `isWorldGeneration()`, true here.
-                cx.region.mark_post_process(target);
-                if Self::write(cx, target, new) {
-                    count += 1;
+                if self.can_spread_into(cx, &mut near, candidate.0, candidate.1) {
+                    target = Some(candidate);
+                    break;
                 }
+            }
+            let Some((target, face_to)) = target else {
+                continue;
+            };
+            let new = self.state_for_placement(cx, &mut near, target, Dir::ALL[face_to]);
+            let at = near.pos(target);
+            // `SpreadConfig.placeBlock` with `postProcess` = `isWorldGeneration()`, true here.
+            cx.region.mark_post_process(at);
+            let written = match new {
+                Placement::Id(id) => self.write_id(cx, at, id),
+                Placement::State(state) => self.write(cx, at, state),
+            };
+            near.forget(target);
+            if written {
+                count += 1;
             }
         }
         count
     }
 
-    fn valid_for_placement(
+    /// `support::face_full` for the block at `at`, read through `near`.
+    fn near_face_full(
         &self,
         cx: &mut FeatureContext<'_, '_, '_>,
-        old: &BlockState,
-        pos: BlockPos,
-        face: Dir,
+        near: &mut Near,
+        at: Local,
+        face: usize,
+        collision: bool,
     ) -> bool {
-        if self.is_vein(old) && Self::has_face(old, face) {
-            return false;
-        }
-        can_attach_to(cx, pos, face)
+        let info = near.get(self, cx, at);
+        Self::face_full_known(info, Dir::ALL[face], collision).unwrap_or_else(|| {
+            near.records += 1;
+            Self::record_shape(cx, near.pos(at));
+            false
+        })
     }
 
-    /// `SculkVeinBlock.getStateForPlacement`.
+    /// `SculkVeinBlock.getStateForPlacement` for the block now at `at`, which `can_spread_into`
+    /// has just accepted with `face`. Its own tests -- no vein face there already, and a face to
+    /// attach to -- are two of the ones `can_spread_into` passed on the same blocks, with nothing
+    /// written since, so they pass again (and an attach test that passes records nothing).
     fn state_for_placement(
         &self,
         cx: &mut FeatureContext<'_, '_, '_>,
-        old: &BlockState,
-        pos: BlockPos,
+        near: &mut Near,
+        at: Local,
         face: Dir,
-    ) -> Option<BlockState> {
-        if !self.valid_for_placement(cx, old, pos, face) {
-            return None;
-        }
-        let base = if self.is_vein(old) {
-            old.clone()
-        } else if water_source(cx, old) {
-            waterlogged(self.vein.clone(), true)
+    ) -> Placement {
+        let existing = near.get(self, cx, at);
+        let vein = existing.has(I_VEIN);
+        debug_assert!(!(vein && existing.has_face(face)));
+        if vein && !existing.has(I_CANONICAL) {
+            let state = block_in(cx.region, near.pos(at)).clone();
+            Placement::State(Self::with_face(state, face, true))
+        } else if vein {
+            Placement::Id(self.vein_id(
+                cx,
+                existing.faces() | face_bit(face),
+                existing.has(I_WATERLOGGED),
+            ))
         } else {
-            self.vein.clone()
-        };
-        Some(Self::with_face(base, face, true))
+            let wet =
+                existing.fact_in(BlockFact::Water) && existing.fact_in(BlockFact::FluidSource);
+            Placement::Id(self.vein_id(cx, face_bit(face), wet))
+        }
     }
 
-    /// `MultifaceSpreader.canSpreadInto` with the sculk vein spreader's rules.
+    /// `MultifaceSpreader.canSpreadInto` with the sculk vein spreader's rules, from the source
+    /// of `near` into the block at `target`, on its face `face` (a `Dir::ALL` index).
     fn can_spread_into(
         &self,
         cx: &mut FeatureContext<'_, '_, '_>,
-        source: BlockPos,
-        target: BlockPos,
-        face: Dir,
+        near: &mut Near,
+        target: Local,
+        face: usize,
     ) -> bool {
-        // Asked about every candidate of every cursor step, nearly all of which fail: states are
-        // borrowed and facts come from the region's bits, so that a refusal copies nothing.
-        let against = block_in(cx.region, relative(target, face, 1));
-        if ["sculk", "sculk_catalyst", "moving_piston"]
-            .iter()
-            .any(|blocker| is_block(against, blocker))
-        {
+        let behind = step(target, face);
+        if near.get(self, cx, behind).has(I_BLOCKER) {
             return false;
         }
-        if dist_manhattan(source, target) == 2 {
-            let neighbor = relative(source, face.opposite(), 1);
-            if face_full(cx, neighbor, face, false) {
+        // `distManhattan(source, target)`.
+        if MANHATTAN[target] == 2 {
+            let neighbor = step(SOURCE, opposite(face));
+            if self.near_face_full(cx, near, neighbor, face, false) {
                 return false;
             }
         }
-        let bits = cx.region.bits_or_void(target);
-        let fact = |fact: BlockFact| bits & fact as u32 != 0;
-        let source_water = fact(BlockFact::Water) && fact(BlockFact::FluidSource);
-        if (fact(BlockFact::Water) || fact(BlockFact::Lava)) && !source_water {
+        let existing = near.get(self, cx, target);
+        let water = existing.fact_in(BlockFact::Water);
+        let any_fluid_here = water || existing.fact_in(BlockFact::Lava);
+        let water_source_here = water && existing.fact_in(BlockFact::FluidSource);
+        if any_fluid_here && !water_source_here {
             return false;
         }
-        let existing = block_in(cx.region, target);
-        let vein = self.is_vein(existing);
-        let replaceable = fact(BlockFact::Replaceable)
-            || fact(BlockFact::Air)
+        if existing.has(I_FIRE) {
+            return false;
+        }
+        let vein = existing.has(I_VEIN);
+        let replaceable = existing.fact_in(BlockFact::Replaceable)
+            || existing.fact_in(BlockFact::Air)
             || vein
-            || (source_water && is_block(existing, "water"));
-        if !replaceable
-            || (vein && Self::has_face(existing, face))
-            || Self::in_tag(cx, "fire", existing)
-        {
-            return false;
-        }
-        can_attach_to(cx, target, face)
+            || (existing.has(I_WATER) && water_source_here);
+        // `MultifaceBlock.canAttachTo(target, face)`: the face of the block behind it.
+        replaceable
+            && !(vein && existing.faces() & 1 << face != 0)
+            && self.near_face_full(cx, near, behind, opposite(face), true)
     }
 
     /// `SculkBehaviour.attemptUseCharge` for the three behaviours.
@@ -568,17 +1219,20 @@ impl SculkPatchFeature {
                 if !close && self.can_place_growth(cx, pos) {
                     if cx.random.next_int_bounded(GROWTH_SPAWN_COST) < charge {
                         let above = offset(pos, 0, 1, 0);
-                        let mut growth = if cx.random.next_int_bounded(11) == 0 {
-                            self.shrieker.clone()
+                        let which = if cx.random.next_int_bounded(11) == 0 {
+                            0
                         } else {
-                            self.sensor.clone()
+                            1
                         };
-                        if growth.properties.contains_key("waterlogged")
-                            && any_fluid(cx, block_in(cx.region, above))
-                        {
-                            growth = waterlogged(growth, true);
-                        }
-                        Self::write(cx, above, growth);
+                        let (dry, wet) = &self.growths[which];
+                        let slots = &self.ids.growths[which];
+                        let id = match wet {
+                            Some(wet) if self.info(cx, above).any_fluid() => {
+                                Self::id(cx, &slots[1], wet)
+                            }
+                            _ => Self::id(cx, &slots[0], dry),
+                        };
+                        self.write_id(cx, above, id);
                     }
                     return 0.max(charge - GROWTH_SPAWN_COST);
                 }
@@ -600,27 +1254,20 @@ impl SculkPatchFeature {
 
     /// `SculkBlock.canPlaceGrowth`.
     fn can_place_growth(&self, cx: &FeatureContext<'_, '_, '_>, pos: BlockPos) -> bool {
-        let above = block_in(cx.region, offset(pos, 0, 1, 0));
-        let open = state_has(cx, above, BlockFact::Air)
-            || (is_block(above, "water") && water_source(cx, above));
+        let above = self.info(cx, offset(pos, 0, 1, 0));
+        let open = above.fact_in(BlockFact::Air)
+            || (above.has(I_WATER)
+                && above.fact_in(BlockFact::Water)
+                && above.fact_in(BlockFact::FluidSource));
         if !open {
             return false;
         }
-        // What counts toward the cap; see the module doc.
-        let tag = ResourceLocation::minecraft("sculk_growth_inhibitors");
-        let tagged = cx.env.block_tags.get(&tag).is_some();
-        let is_inhibitor = |state: &BlockState| {
-            if tagged {
-                return cx.env.block_tags.contains(&tag, &state.name);
-            }
-            state.name == self.sensor.name || state.name == self.shrieker.name
-        };
         let mut matched = 0;
         // `BlockPos.betweenClosed` walks x fastest, then y, then z.
         for dz in -4..=4 {
             for dy in 0..=2 {
                 for dx in -4..=4 {
-                    if is_inhibitor(block_in(cx.region, offset(pos, dx, dy, dz))) {
+                    if self.info(cx, offset(pos, dx, dy, dz)).has(I_INHIBITOR) {
                         matched += 1;
                         if matched >= 3 {
                             return false;
@@ -634,28 +1281,28 @@ impl SculkPatchFeature {
 
     /// `SculkVeinBlock.attemptPlaceSculk`: turns the block a vein clings to into sculk.
     fn place_sculk(&self, cx: &mut FeatureContext<'_, '_, '_>, pos: BlockPos) -> bool {
-        let state = Self::state_at(cx, pos);
+        let faces = self.info(cx, pos).faces();
         let mut directions = Dir::ALL;
         shuffle(&mut directions, cx.random);
         for support in directions {
-            if !Self::has_face(&state, support) {
+            if faces & face_bit(support) == 0 {
                 continue;
             }
             let support_pos = relative(pos, support, 1);
-            let support_state = block_in(cx.region, support_pos);
-            if !(Self::in_tag(cx, "sculk_replaceable_world_gen", support_state)) {
+            if !self.info(cx, support_pos).has(I_REPLACEABLE_WORLD_GEN) {
                 continue;
             }
-            Self::write(cx, support_pos, self.sculk.clone());
-            self.spread_all(cx, &self.sculk, support_pos, &ALL_SPREADS);
+            let sculk = Self::id(cx, &self.ids.sculk, &self.sculk);
+            self.write_id(cx, support_pos, sculk);
+            self.spread_all(cx, None, support_pos, &ALL_SPREADS);
             let skip = support.opposite();
             for direction in Dir::ALL {
                 if direction == skip {
                     continue;
                 }
                 let vein_pos = relative(support_pos, direction, 1);
-                let possible = Self::state_at(cx, vein_pos);
-                if self.is_vein(&possible) {
+                let possible = self.read(cx, vein_pos);
+                if possible.info.has(I_VEIN) {
                     self.on_discharged(cx, Behaviour::Vein, &possible, vein_pos);
                 }
             }
@@ -670,16 +1317,46 @@ impl SculkPatchFeature {
         &self,
         cx: &mut FeatureContext<'_, '_, '_>,
         behaviour: Behaviour,
+        read: &Read,
+        pos: BlockPos,
+    ) {
+        if behaviour != Behaviour::Vein || !read.info.has(I_VEIN) {
+            return;
+        }
+        if let Some(state) = &read.state {
+            return self.on_discharged_state(cx, state, pos);
+        }
+        let mut faces = read.info.faces();
+        for direction in Dir::ALL {
+            if faces & face_bit(direction) != 0
+                && self.info(cx, relative(pos, direction, 1)).has(I_SCULK)
+            {
+                faces &= !face_bit(direction);
+            }
+        }
+        let id = if faces == 0 {
+            if self.info(cx, pos).any_fluid() {
+                Self::id(cx, &self.ids.water, &self.water)
+            } else {
+                Self::id(cx, &self.ids.air, &self.air)
+            }
+        } else {
+            self.vein_id(cx, faces, read.info.has(I_WATERLOGGED))
+        };
+        self.write_id(cx, pos, id);
+    }
+
+    /// [`Self::on_discharged`] for a vein that is not canonical, worked on its state.
+    fn on_discharged_state(
+        &self,
+        cx: &mut FeatureContext<'_, '_, '_>,
         state: &BlockState,
         pos: BlockPos,
     ) {
-        if behaviour != Behaviour::Vein || !self.is_vein(state) {
-            return;
-        }
         let mut state = state.clone();
         for direction in Dir::ALL {
             if Self::has_face(&state, direction)
-                && block_in(cx.region, relative(pos, direction, 1)).name == self.sculk.name
+                && self.info(cx, relative(pos, direction, 1)).has(I_SCULK)
             {
                 state = Self::with_face(state, direction, false);
             }
@@ -688,14 +1365,13 @@ impl SculkPatchFeature {
             .into_iter()
             .any(|direction| Self::has_face(&state, direction))
         {
-            let here = block_in(cx.region, pos);
-            state = if any_fluid(cx, here) {
+            state = if self.info(cx, pos).any_fluid() {
                 self.water.clone()
             } else {
                 self.air.clone()
             };
         }
-        Self::write(cx, pos, state);
+        self.write(cx, pos, state);
     }
 
     /// `ChargeCursor.getValidMovementPos`.
@@ -705,17 +1381,7 @@ impl SculkPatchFeature {
         pos: BlockPos,
         origin: BlockPos,
     ) -> Option<BlockPos> {
-        // `NON_CORNER_NEIGHBOURS` in `BlockPos.betweenClosed` order: x fastest, then y, then z.
-        let mut offsets = Vec::with_capacity(18);
-        for z in -1..=1 {
-            for y in -1..=1 {
-                for x in -1..=1 {
-                    if (x == 0 || y == 0 || z == 0) && (x, y, z) != (0, 0, 0) {
-                        offsets.push((x, y, z));
-                    }
-                }
-            }
-        }
+        let mut offsets = NON_CORNER_NEIGHBOURS;
         shuffle(&mut offsets, cx.random);
         let mut best = pos;
         for (x, y, z) in offsets {
@@ -725,21 +1391,21 @@ impl SculkPatchFeature {
             if dx.wrapping_mul(dx).wrapping_add(dz.wrapping_mul(dz)) > 144 {
                 continue;
             }
-            if self.behaviour(block_in(cx.region, neighbour)) == Behaviour::Default
-                || !self.unobstructed_move(cx, pos, neighbour)
-            {
+            let transferee = self.info(cx, neighbour);
+            if transferee.behaviour() == Behaviour::Default {
+                continue;
+            }
+            if !self.unobstructed_move(cx, pos, neighbour) {
                 continue;
             }
             best = neighbour;
-            let transferee = block_in(cx.region, neighbour);
-            if self.is_vein(transferee) {
+            if transferee.has(I_VEIN) {
+                let faces = transferee.faces();
                 let substrate = Dir::ALL.into_iter().any(|direction| {
-                    Self::has_face(transferee, direction)
-                        && Self::in_tag(
-                            cx,
-                            "sculk_replaceable",
-                            block_in(cx.region, relative(neighbour, direction, 1)),
-                        )
+                    faces & face_bit(direction) != 0
+                        && self
+                            .info(cx, relative(neighbour, direction, 1))
+                            .has(I_REPLACEABLE)
                 });
                 if substrate {
                     break;
@@ -776,11 +1442,16 @@ impl SculkPatchFeature {
         } else {
             (dir_x, dir_y)
         };
-        Self::unobstructed(cx, from, a) || Self::unobstructed(cx, from, b)
+        self.unobstructed(cx, from, a) || self.unobstructed(cx, from, b)
     }
 
-    fn unobstructed(cx: &mut FeatureContext<'_, '_, '_>, from: BlockPos, direction: Dir) -> bool {
-        !face_full(
+    fn unobstructed(
+        &self,
+        cx: &mut FeatureContext<'_, '_, '_>,
+        from: BlockPos,
+        direction: Dir,
+    ) -> bool {
+        !self.face_full(
             cx,
             relative(from, direction, 1),
             direction.opposite(),

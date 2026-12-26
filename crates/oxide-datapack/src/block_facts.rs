@@ -125,7 +125,8 @@ impl BlockFacts {
             .is_some_and(|bits| bits & fact as u32 != 0)
     }
 
-    /// Every fact of `state` as `BlockFact` bits; 0 for a state the table does not know.
+    /// Every fact of `state` at once, as `BlockFact` bits: `bits(state) & fact as u32 != 0` is
+    /// `is(state, fact)`. A state the table does not know has none.
     pub fn bits(&self, state: &BlockState) -> u32 {
         self.flags.get(state).copied().unwrap_or(0)
     }

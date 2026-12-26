@@ -842,6 +842,7 @@ dependencies = [
 name = "oxide-chunkgen"
 version = "0.1.0"
 dependencies = [
+ "ahash",
  "anyhow",
  "oxide-biome",
  "oxide-core",
@@ -864,6 +865,7 @@ dependencies = [
 name = "oxide-datapack"
 version = "0.1.0"
 dependencies = [
+ "ahash",
  "anyhow",
  "fastnbt",
  "flate2",

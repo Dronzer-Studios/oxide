@@ -107,7 +107,7 @@ impl SpringFeature {
         if rocks != self.rock_count || holes != self.hole_count {
             return false;
         }
-        let placed = cx.region.set_block(pos, self.state.clone());
+        let placed = cx.region.set_block_ref(pos, &self.state);
         cx.region.schedule_fluid_tick(pos, self.fluid.clone());
         placed
     }
