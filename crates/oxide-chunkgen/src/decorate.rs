@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use oxide_core::{
     BlockPos, BlockState, ChunkData, ChunkPos, ChunkStatus, FastHashMap, FastHashSet, Heightmap,
-    HeightmapType,
+    HeightmapType, PackedChunk,
 };
 use oxide_datapack::{BlockFact, BlockFacts};
 
@@ -80,6 +80,13 @@ impl<K: Hash + Eq + Clone, V: Clone> Bounded<K, V> {
 /// adjacent chunks rarely meet on one lock.
 const SHARDS: usize = 16;
 
+fn shard_of(pos: ChunkPos) -> usize {
+    pos.x
+        .wrapping_mul(31)
+        .wrapping_add(pos.z)
+        .rem_euclid(SHARDS as i32) as usize
+}
+
 /// A sharded, bounded memo of one value per chunk that computes each value once.
 ///
 /// A thread asking for a value another thread is still computing waits for it instead of
@@ -104,10 +111,9 @@ impl<V> Memo<V> {
     }
 
     fn get_or_compute(&self, pos: ChunkPos, compute: impl FnOnce() -> V) -> Arc<V> {
-        let shard = (pos.x.wrapping_mul(31).wrapping_add(pos.z)).rem_euclid(SHARDS as i32);
         let slot = {
             let locking = Stopwatch::start();
-            let mut map = self.shards[shard as usize]
+            let mut map = self.shards[shard_of(pos)]
                 .lock()
                 .expect("decoration cache poisoned");
             locking.stop(&self.stats.lock);
@@ -141,9 +147,66 @@ impl<V> Memo<V> {
     }
 }
 
+/// Undecorated chunks that fell out of the unpacked memo, packed and bounded by the bytes they
+/// hold. Players in different places, or one long frontier, need far more terrain at hand than
+/// fits unpacked, and unpacking a chunk costs a small part of generating it.
+struct PackedTerrain {
+    shards: Vec<Mutex<PackedShard>>,
+    bytes_per_shard: usize,
+}
+
+#[derive(Default)]
+struct PackedShard {
+    entries: HashMap<ChunkPos, Arc<PackedChunk>>,
+    age: VecDeque<ChunkPos>,
+    bytes: usize,
+}
+
+impl PackedTerrain {
+    fn new(bytes: usize) -> Self {
+        Self {
+            shards: (0..SHARDS).map(|_| Mutex::default()).collect(),
+            bytes_per_shard: bytes / SHARDS,
+        }
+    }
+
+    fn shard(&self, pos: ChunkPos) -> std::sync::MutexGuard<'_, PackedShard> {
+        self.shards[shard_of(pos)]
+            .lock()
+            .expect("packed terrain poisoned")
+    }
+
+    fn get(&self, pos: ChunkPos) -> Option<ChunkData> {
+        let packed = self.shard(pos).entries.get(&pos).cloned();
+        packed.map(|chunk| chunk.unpack())
+    }
+
+    fn insert(&self, chunk: &ChunkData) {
+        if self.bytes_per_shard == 0 {
+            return;
+        }
+        let packed = Arc::new(PackedChunk::pack(chunk));
+        let mut shard = self.shard(chunk.pos);
+        shard.bytes += packed.bytes();
+        match shard.entries.insert(chunk.pos, packed) {
+            Some(replaced) => shard.bytes -= replaced.bytes(),
+            None => shard.age.push_back(chunk.pos),
+        }
+        while shard.bytes > self.bytes_per_shard {
+            let Some(oldest) = shard.age.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = shard.entries.remove(&oldest) {
+                shard.bytes -= evicted.bytes();
+            }
+        }
+    }
+}
+
 /// Memoised terrain and decoration writes, shared by every thread generating one world.
 pub struct DecorationCache {
     terrain: Memo<ChunkData>,
+    packed: PackedTerrain,
     writes: Memo<SourceOutput>,
 }
 
@@ -154,11 +217,13 @@ pub struct DecorationCache {
 type SourceOutput = ([Bucket; 9], ChunkExtras);
 
 impl DecorationCache {
-    /// `terrain_chunks` bounds memory: an undecorated chunk is a few hundred kilobytes, and
-    /// finishing one chunk touches the 5x5 around it.
-    pub fn new(terrain_chunks: usize, write_lists: usize) -> Self {
+    /// `terrain_chunks` unpacked chunks are kept ready to read: finishing one chunk touches the
+    /// 5x5 around it. Behind them, `packed_bytes` of packed terrain saves generating it again;
+    /// zero turns that off.
+    pub fn new(terrain_chunks: usize, write_lists: usize, packed_bytes: usize) -> Self {
         Self {
             terrain: Memo::new(terrain_chunks.max(25), &deco_stats::TERRAIN),
+            packed: PackedTerrain::new(packed_bytes),
             writes: Memo::new(write_lists.max(9), &deco_stats::WRITES),
         }
     }
@@ -188,7 +253,18 @@ impl DecorationCache {
         pos: ChunkPos,
         generate: &(dyn Fn(ChunkPos) -> ChunkData + Sync),
     ) -> Arc<ChunkData> {
-        self.terrain.get_or_compute(pos, || generate(pos))
+        self.terrain.get_or_compute(pos, || {
+            let timer = Stopwatch::start();
+            if let Some(chunk) = self.packed.get(pos) {
+                timer.stop(&deco_stats::UNPACK);
+                return chunk;
+            }
+            let timer = Stopwatch::start();
+            let chunk = generate(pos);
+            timer.stop(&deco_stats::GENERATE);
+            self.packed.insert(&chunk);
+            chunk
+        })
     }
 
     fn writes(
@@ -448,7 +524,7 @@ mod tests {
     #[test]
     fn a_chunk_gets_its_own_writes_and_its_neighbours() {
         let facts = facts();
-        let cache = DecorationCache::new(64, 64);
+        let cache = DecorationCache::new(64, 64, 0);
         let terrain = |pos: ChunkPos| flat_chunk(pos, 64);
         let chunk = decorated_chunk(ChunkPos::new(0, 0), &terrain, &Poles, &facts, &cache);
 
@@ -482,13 +558,13 @@ mod tests {
             ChunkPos::new(-1, -1),
         ];
 
-        let warm = DecorationCache::new(64, 64);
+        let warm = DecorationCache::new(64, 64, 0);
         let forward: Vec<ChunkData> = targets
             .iter()
             .map(|&pos| decorated_chunk(pos, &terrain, &Poles, &facts, &warm))
             .collect();
         // Reverse order, and a cache so small everything is evicted and recomputed.
-        let cold = DecorationCache::new(1, 1);
+        let cold = DecorationCache::new(1, 1, 0);
         let mut backward: Vec<ChunkData> = targets
             .iter()
             .rev()
@@ -533,7 +609,7 @@ mod tests {
     #[test]
     fn extras_follow_the_finished_blocks_and_are_deduplicated() {
         let facts = facts();
-        let cache = DecorationCache::new(64, 64);
+        let cache = DecorationCache::new(64, 64, 0);
         let terrain = |pos: ChunkPos| flat_chunk(pos, 64);
         let (chunk, extras) =
             decorated_chunk_with_extras(ChunkPos::new(0, 0), &terrain, &Entities, &facts, &cache);
@@ -573,9 +649,66 @@ mod tests {
     }
 
     #[test]
+    fn evicted_terrain_is_unpacked_instead_of_generated_again() {
+        let facts = facts();
+        let calls = AtomicUsize::new(0);
+        let terrain = |pos: ChunkPos| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            flat_chunk(pos, 60 + (pos.x + pos.z).rem_euclid(3))
+        };
+        // Far more chunks than the unpacked memo holds, asked for twice.
+        let run = |cache: &DecorationCache| -> Vec<ChunkData> {
+            (0..2)
+                .flat_map(|_| (0..36).map(|i| ChunkPos::new(i % 6, i / 6)))
+                .map(|pos| decorated_chunk(pos, &terrain, &Poles, &facts, cache))
+                .collect()
+        };
+        let packed = run(&DecorationCache::new(1, 1, 64 << 20));
+        // The 6x6 asked for and the two rings around it, once each.
+        assert_eq!(calls.swap(0, Ordering::Relaxed), 10 * 10);
+        let plain = run(&DecorationCache::new(1, 1, 0));
+        assert!(calls.load(Ordering::Relaxed) > 10 * 10);
+        for (a, b) in packed.iter().zip(&plain) {
+            assert_eq!(a.heightmaps.len(), b.heightmaps.len());
+            for (left, right) in a.sections.iter().zip(&b.sections) {
+                assert_eq!(left.block_states.palette(), right.block_states.palette());
+                assert_eq!(left.block_states.indices(), right.block_states.indices());
+                assert_eq!(left.biomes.palette(), right.biomes.palette());
+                assert_eq!(left.biomes.indices(), right.biomes.indices());
+            }
+        }
+    }
+
+    #[test]
+    fn packed_terrain_stays_within_its_bytes() {
+        let one = PackedChunk::pack(&flat_chunk(ChunkPos::new(0, 0), 64)).bytes();
+        let store = PackedTerrain::new(one * SHARDS * 3);
+        for x in 0..12 {
+            for z in 0..12 {
+                store.insert(&flat_chunk(ChunkPos::new(x, z), 64));
+            }
+        }
+        for shard in &store.shards {
+            let shard = shard.lock().unwrap();
+            assert!(shard.bytes <= store.bytes_per_shard);
+            assert_eq!(shard.entries.len(), shard.age.len());
+            assert_eq!(
+                shard.bytes,
+                shard
+                    .entries
+                    .values()
+                    .map(|chunk| chunk.bytes())
+                    .sum::<usize>()
+            );
+        }
+        assert!(store.get(ChunkPos::new(11, 11)).is_some());
+        assert!(store.get(ChunkPos::new(0, 0)).is_none());
+    }
+
+    #[test]
     fn terrain_is_generated_once_per_chunk_while_cached() {
         let facts = facts();
-        let cache = DecorationCache::new(64, 64);
+        let cache = DecorationCache::new(64, 64, 0);
         let calls = AtomicUsize::new(0);
         let terrain = |pos: ChunkPos| {
             calls.fetch_add(1, Ordering::Relaxed);

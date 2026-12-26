@@ -54,6 +54,10 @@ impl MemoStats {
 
 pub static TERRAIN: MemoStats = MemoStats::new();
 pub static WRITES: MemoStats = MemoStats::new();
+/// Terrain generated from nothing, as opposed to unpacked.
+pub static GENERATE: Counter = Counter::new();
+/// Terrain taken from the packed store.
+pub static UNPACK: Counter = Counter::new();
 /// One finished chunk, end to end.
 pub static CHUNK: Counter = Counter::new();
 /// Copying the cached terrain the finished chunk starts from.
@@ -183,6 +187,8 @@ pub fn report(chunks: u64) -> String {
         ("  apply writes", &APPLY),
         ("  extras", &EXTRAS),
         ("  heightmaps", &HEIGHTMAPS),
+        ("terrain: generated", &GENERATE),
+        ("terrain: unpacked", &UNPACK),
         ("source: build 3x3 region", &REGION_NEW),
         ("source: run features", &DECORATE),
         ("source: split buckets", &BUCKETS),
