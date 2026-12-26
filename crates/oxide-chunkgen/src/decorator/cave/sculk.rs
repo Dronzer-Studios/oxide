@@ -491,11 +491,12 @@ impl SculkPatchFeature {
         target: BlockPos,
         face: Dir,
     ) -> bool {
-        let existing = Self::state_at(cx, target);
-        let against = Self::state_at(cx, relative(target, face, 1));
+        // Asked about every candidate of every cursor step, nearly all of which fail: states are
+        // borrowed and facts come from the region's bits, so that a refusal copies nothing.
+        let against = block_in(cx.region, relative(target, face, 1));
         if ["sculk", "sculk_catalyst", "moving_piston"]
             .iter()
-            .any(|blocker| is_block(&against, blocker))
+            .any(|blocker| is_block(against, blocker))
         {
             return false;
         }
@@ -505,17 +506,25 @@ impl SculkPatchFeature {
                 return false;
             }
         }
-        if any_fluid(cx, &existing) && !water_source(cx, &existing) {
+        let bits = cx.region.bits_or_void(target);
+        let fact = |fact: BlockFact| bits & fact as u32 != 0;
+        let source_water = fact(BlockFact::Water) && fact(BlockFact::FluidSource);
+        if (fact(BlockFact::Water) || fact(BlockFact::Lava)) && !source_water {
             return false;
         }
-        if Self::in_tag(cx, "fire", &existing) {
+        let existing = block_in(cx.region, target);
+        let vein = self.is_vein(existing);
+        let replaceable = fact(BlockFact::Replaceable)
+            || fact(BlockFact::Air)
+            || vein
+            || (source_water && is_block(existing, "water"));
+        if !replaceable
+            || (vein && Self::has_face(existing, face))
+            || Self::in_tag(cx, "fire", existing)
+        {
             return false;
         }
-        let replaceable = state_has(cx, &existing, BlockFact::Replaceable)
-            || state_has(cx, &existing, BlockFact::Air)
-            || self.is_vein(&existing)
-            || (is_block(&existing, "water") && water_source(cx, &existing));
-        replaceable && self.valid_for_placement(cx, &existing, target, face)
+        can_attach_to(cx, target, face)
     }
 
     /// `SculkBehaviour.attemptUseCharge` for the three behaviours.
@@ -589,15 +598,6 @@ impl SculkPatchFeature {
         }
     }
 
-    /// Whether `state` counts toward the cap on nearby sensors and shriekers.
-    fn is_inhibitor(&self, cx: &FeatureContext<'_, '_, '_>, state: &BlockState) -> bool {
-        let tag = ResourceLocation::minecraft("sculk_growth_inhibitors");
-        if cx.env.block_tags.get(&tag).is_some() {
-            return cx.env.block_tags.contains(&tag, &state.name);
-        }
-        state.name == self.sensor.name || is_block(state, "sculk_shrieker")
-    }
-
     /// `SculkBlock.canPlaceGrowth`.
     fn can_place_growth(&self, cx: &FeatureContext<'_, '_, '_>, pos: BlockPos) -> bool {
         let above = block_in(cx.region, offset(pos, 0, 1, 0));
@@ -606,12 +606,21 @@ impl SculkPatchFeature {
         if !open {
             return false;
         }
+        // What counts toward the cap; see the module doc.
+        let tag = ResourceLocation::minecraft("sculk_growth_inhibitors");
+        let tagged = cx.env.block_tags.get(&tag).is_some();
+        let is_inhibitor = |state: &BlockState| {
+            if tagged {
+                return cx.env.block_tags.contains(&tag, &state.name);
+            }
+            state.name == self.sensor.name || state.name == self.shrieker.name
+        };
         let mut matched = 0;
         // `BlockPos.betweenClosed` walks x fastest, then y, then z.
         for dz in -4..=4 {
             for dy in 0..=2 {
                 for dx in -4..=4 {
-                    if self.is_inhibitor(cx, block_in(cx.region, offset(pos, dx, dy, dz))) {
+                    if is_inhibitor(block_in(cx.region, offset(pos, dx, dy, dz))) {
                         matched += 1;
                         if matched >= 3 {
                             return false;
@@ -716,16 +725,16 @@ impl SculkPatchFeature {
             if dx.wrapping_mul(dx).wrapping_add(dz.wrapping_mul(dz)) > 144 {
                 continue;
             }
-            let transferee = Self::state_at(cx, neighbour);
-            if self.behaviour(&transferee) == Behaviour::Default
+            if self.behaviour(block_in(cx.region, neighbour)) == Behaviour::Default
                 || !self.unobstructed_move(cx, pos, neighbour)
             {
                 continue;
             }
             best = neighbour;
-            if self.is_vein(&transferee) {
+            let transferee = block_in(cx.region, neighbour);
+            if self.is_vein(transferee) {
                 let substrate = Dir::ALL.into_iter().any(|direction| {
-                    Self::has_face(&transferee, direction)
+                    Self::has_face(transferee, direction)
                         && Self::in_tag(
                             cx,
                             "sculk_replaceable",
