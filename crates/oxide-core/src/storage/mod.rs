@@ -4,9 +4,9 @@ mod chunk;
 mod heightmap;
 mod paletted;
 
-pub use chunk::{ChunkData, ChunkSection, ChunkStatus};
+pub use chunk::{ChunkData, ChunkSection, ChunkStatus, PackedChunk};
 pub use heightmap::{Heightmap, HeightmapType};
-pub use paletted::PalettedContainer;
+pub use paletted::{PackedContainer, PalettedContainer};
 
 /// Shared bit-packing routine for vanilla's `SimpleBitStorage` layout: entries are packed
 /// into `i64` words at `bits_per_entry` bits each, entries never span a word boundary (the

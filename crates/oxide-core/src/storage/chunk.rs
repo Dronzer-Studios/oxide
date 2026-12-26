@@ -1,6 +1,6 @@
 //! Chunk section and chunk-level data model.
 
-use super::{Heightmap, HeightmapType, PalettedContainer};
+use super::{Heightmap, HeightmapType, PackedContainer, PalettedContainer};
 use crate::ident::{BiomeId, BlockState};
 use crate::pos::ChunkPos;
 use std::collections::HashMap;
@@ -89,6 +89,88 @@ impl ChunkData {
 
     pub fn section_count(&self) -> usize {
         (self.height / 16) as usize
+    }
+}
+
+/// A [`ChunkData`] at rest; see [`PackedContainer`].
+#[derive(Debug, Clone)]
+pub struct PackedChunk {
+    pos: ChunkPos,
+    min_y: i32,
+    height: i32,
+    sections: Box<[PackedSection]>,
+    heightmaps: HashMap<HeightmapType, Heightmap>,
+    status: ChunkStatus,
+    needs_relight: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PackedSection {
+    y: i8,
+    block_states: PackedContainer<BlockState>,
+    biomes: PackedContainer<BiomeId>,
+}
+
+impl PackedChunk {
+    /// What one palette entry is taken to occupy, names and properties included. High on
+    /// purpose: [`Self::bytes`] exists to bound memory.
+    const PALETTE_ENTRY_BYTES: usize = 256;
+
+    pub fn pack(chunk: &ChunkData) -> Self {
+        Self {
+            pos: chunk.pos,
+            min_y: chunk.min_y,
+            height: chunk.height,
+            sections: chunk
+                .sections
+                .iter()
+                .map(|section| PackedSection {
+                    y: section.y,
+                    block_states: PackedContainer::pack(&section.block_states),
+                    biomes: PackedContainer::pack(&section.biomes),
+                })
+                .collect(),
+            heightmaps: chunk.heightmaps.clone(),
+            status: chunk.status,
+            needs_relight: chunk.needs_relight,
+        }
+    }
+
+    pub fn unpack(&self) -> ChunkData {
+        ChunkData {
+            pos: self.pos,
+            min_y: self.min_y,
+            height: self.height,
+            sections: self
+                .sections
+                .iter()
+                .map(|section| ChunkSection {
+                    y: section.y,
+                    block_states: section.block_states.unpack(),
+                    biomes: section.biomes.unpack(),
+                })
+                .collect(),
+            heightmaps: self.heightmaps.clone(),
+            status: self.status,
+            needs_relight: self.needs_relight,
+        }
+    }
+
+    /// Roughly the memory this chunk holds.
+    pub fn bytes(&self) -> usize {
+        let sections: usize = self
+            .sections
+            .iter()
+            .map(|section| {
+                let (block_bytes, block_palette) = section.block_states.footprint();
+                let (biome_bytes, biome_palette) = section.biomes.footprint();
+                size_of::<PackedSection>()
+                    + block_bytes
+                    + biome_bytes
+                    + (block_palette + biome_palette) * Self::PALETTE_ENTRY_BYTES
+            })
+            .sum();
+        size_of::<Self>() + sections + self.heightmaps.len() * size_of::<Heightmap>()
     }
 }
 

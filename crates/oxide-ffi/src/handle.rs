@@ -83,11 +83,13 @@ struct Decoration {
     cache: DecorationCache,
 }
 
-/// Undecorated chunks kept for decoration, ~1.3 MB each unpacked: finishing a chunk reads the
-/// 5x5 around it, and neighbouring requests share most of that. 2048 was tried for a Chunky
-/// spiral and bought no speed while pushing the server process to 19 GB resident, so it stays
-/// small until terrain is cached packed.
+/// Undecorated chunks kept ready to read, ~1.3 MB each unpacked: finishing a chunk reads the
+/// 5x5 around it, and neighbouring requests share most of that. Small because of its size: 2048
+/// pushed a server process to 19 GB resident. [`PACKED_TERRAIN_BYTES`] is what covers several
+/// players and long frontiers.
 const TERRAIN_CACHE_CHUNKS: usize = 256;
+/// Packed undecorated terrain kept behind that.
+const PACKED_TERRAIN_BYTES: usize = 512 << 20;
 /// Per-chunk decoration write lists kept. Small next to terrain.
 const WRITE_CACHE_CHUNKS: usize = 1024;
 
@@ -228,7 +230,11 @@ impl OxideGenerator {
             BiomeDecorator::new(&datapack, &possible_biomes, seed, settings.sea_level)
                 .map(|decorator| Decoration {
                     decorator,
-                    cache: DecorationCache::new(TERRAIN_CACHE_CHUNKS, WRITE_CACHE_CHUNKS),
+                    cache: DecorationCache::new(
+                        TERRAIN_CACHE_CHUNKS,
+                        WRITE_CACHE_CHUNKS,
+                        PACKED_TERRAIN_BYTES,
+                    ),
                 })
                 .map_err(|e| format!("{e:#}"))
         };
@@ -351,10 +357,11 @@ impl OxideGenerator {
     }
 
     /// Replaces the decoration cache with one of the given sizes, dropping what it held. For a
-    /// caller that knows its working set, such as the offline pregen generating in bands.
+    /// caller that knows its working set, such as the offline pregen generating in bands; it
+    /// gets no packed terrain behind the cache.
     pub fn resize_decoration_cache(&mut self, terrain_chunks: usize, write_lists: usize) {
         if let Ok(decoration) = &mut self.decoration {
-            decoration.cache = DecorationCache::new(terrain_chunks, write_lists);
+            decoration.cache = DecorationCache::new(terrain_chunks, write_lists, 0);
         }
     }
 

@@ -22,5 +22,6 @@ pub use rng::{
     WorldgenRandom, Xoroshiro128PlusPlus, XoroshiroPositionalRandomFactory,
 };
 pub use storage::{
-    ChunkData, ChunkSection, ChunkStatus, Heightmap, HeightmapType, PalettedContainer,
+    ChunkData, ChunkSection, ChunkStatus, Heightmap, HeightmapType, PackedChunk, PackedContainer,
+    PalettedContainer,
 };

@@ -171,6 +171,87 @@ impl<T: Clone + Eq + Hash> PalettedContainer<T> {
     }
 }
 
+/// A [`PalettedContainer`] at rest: the same values and palette order in the fewest whole bytes
+/// per slot. For keeping many containers in memory; unpack to read or write one.
+#[derive(Debug, Clone)]
+pub struct PackedContainer<T> {
+    size: usize,
+    min_bits: u8,
+    palette: Box<[T]>,
+    indices: PackedIndices,
+}
+
+#[derive(Debug, Clone)]
+enum PackedIndices {
+    /// Every slot holds palette index 0.
+    Zero,
+    /// Two slots per byte, the even slot in the low half: a palette of at most 16.
+    Nibbles(Box<[u8]>),
+    /// A palette of at most 256.
+    Bytes(Box<[u8]>),
+    Words(Box<[u32]>),
+}
+
+impl<T: Clone + Eq + Hash> PackedContainer<T> {
+    pub fn pack(container: &PalettedContainer<T>) -> Self {
+        let data = &container.data;
+        let indices = if data.is_empty() {
+            PackedIndices::Zero
+        } else if container.palette.len() <= 16 {
+            PackedIndices::Nibbles(
+                data.chunks(2)
+                    .map(|pair| pair[0] as u8 | (pair.get(1).map_or(0, |&high| high as u8) << 4))
+                    .collect(),
+            )
+        } else if container.palette.len() <= 256 {
+            PackedIndices::Bytes(data.iter().map(|&index| index as u8).collect())
+        } else {
+            PackedIndices::Words(data.as_slice().into())
+        };
+        Self {
+            size: container.size,
+            min_bits: container.min_bits,
+            palette: container.palette.as_slice().into(),
+            indices,
+        }
+    }
+
+    pub fn unpack(&self) -> PalettedContainer<T> {
+        let data = match &self.indices {
+            PackedIndices::Zero => Vec::new(),
+            PackedIndices::Nibbles(bytes) => {
+                let mut data = Vec::with_capacity(bytes.len() * 2);
+                for &byte in bytes {
+                    data.extend_from_slice(&[u32::from(byte & 15), u32::from(byte >> 4)]);
+                }
+                data.truncate(self.size);
+                data
+            }
+            PackedIndices::Bytes(bytes) => bytes.iter().map(|&index| u32::from(index)).collect(),
+            PackedIndices::Words(words) => words.to_vec(),
+        };
+        PalettedContainer {
+            size: self.size,
+            min_bits: self.min_bits,
+            palette: self.palette.to_vec(),
+            data,
+            // Lookups search the palette until it next grows, which builds the map. A container
+            // that is only read never needs one.
+            index_of: None,
+        }
+    }
+
+    /// Bytes of index storage, and how many palette entries come with it.
+    pub fn footprint(&self) -> (usize, usize) {
+        let bytes = match &self.indices {
+            PackedIndices::Zero => 0,
+            PackedIndices::Nibbles(bytes) | PackedIndices::Bytes(bytes) => bytes.len(),
+            PackedIndices::Words(words) => words.len() * 4,
+        };
+        (bytes, self.palette.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,6 +357,38 @@ mod tests {
         }
         for i in 0..40u16 {
             assert_eq!(*c.get(i as usize), i);
+        }
+    }
+
+    #[test]
+    fn packing_keeps_every_value_and_the_palette_order() {
+        // One palette size on each side of every storage width, and an odd slot count.
+        for size in [64usize, 4095, 4096] {
+            for distinct in [1u32, 2, 16, 17, 256, 257, 700] {
+                let mut c: PalettedContainer<u32> = PalettedContainer::new(size, 4, 0);
+                for slot in 0..size {
+                    c.set(slot, (slot as u32 * 7919) % distinct);
+                }
+                let mut unpacked = PackedContainer::pack(&c).unpack();
+                assert_eq!(
+                    unpacked.palette(),
+                    c.palette(),
+                    "{size} slots, {distinct} values"
+                );
+                assert_eq!(
+                    unpacked.indices(),
+                    c.indices(),
+                    "{size} slots, {distinct} values"
+                );
+                assert_eq!(unpacked.to_packed_longs(), c.to_packed_longs());
+                // Writing on from there must behave as if it had never been packed.
+                for (slot, value) in [(0, distinct / 2), (1, 100_000), (2, 100_000), (3, 0)] {
+                    c.set(slot, value);
+                    unpacked.set_cloned(slot, &value);
+                }
+                assert_eq!(unpacked.palette(), c.palette());
+                assert_eq!(unpacked.indices(), c.indices());
+            }
         }
     }
 
