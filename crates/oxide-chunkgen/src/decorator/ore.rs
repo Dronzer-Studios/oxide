@@ -13,6 +13,7 @@
 //! but are not guaranteed to; a mismatch would shift a blob end by a block now and then.
 
 use crate::decorator::context::fact_in;
+use std::cell::{Cell, RefCell};
 use std::f32::consts::PI;
 use std::str::FromStr;
 
@@ -24,7 +25,7 @@ use oxide_datapack::{BlockFact, BlockFacts, TagSet};
 use super::context::{block_in, Environment, FeatureContext};
 use super::provider::next_bounded;
 use super::state_provider::state_from_spec;
-use crate::region::DecorationRegion;
+use crate::region::{DecorationRegion, StateKey};
 
 /// `RuleTest`: what a replacement target matches.
 #[derive(Debug, Clone)]
@@ -68,19 +69,89 @@ impl RuleTest {
         random: &mut impl RandomSource,
         tags: &TagSet,
     ) -> bool {
+        self.matches(state, tags) && self.roll(random)
+    }
+
+    /// The part of [`Self::test`] that depends only on the state: no random draw.
+    fn matches(&self, state: &BlockState, tags: &TagSet) -> bool {
         match self {
             Self::AlwaysTrue => true,
-            Self::BlockMatch(name) => state.name == *name,
-            Self::BlockStateMatch(expected) => state == expected,
+            Self::BlockMatch(name) | Self::RandomBlockMatch(name, _) => state.name == *name,
+            Self::BlockStateMatch(expected) | Self::RandomBlockStateMatch(expected, _) => {
+                state == expected
+            }
             Self::TagMatch(tag) => tags.contains(tag, &state.name),
-            Self::RandomBlockMatch(name, probability) => {
-                state.name == *name && random.next_float() < *probability
-            }
-            Self::RandomBlockStateMatch(expected, probability) => {
-                state == expected && random.next_float() < *probability
-            }
         }
     }
+
+    /// The rest of [`Self::test`] once [`Self::matches`] holds: the random variants' draw.
+    fn roll(&self, random: &mut impl RandomSource) -> bool {
+        match self {
+            Self::RandomBlockMatch(_, probability)
+            | Self::RandomBlockStateMatch(_, probability) => random.next_float() < *probability,
+            _ => true,
+        }
+    }
+}
+
+/// Slots in a [`MatchCache`].
+const MATCH_SLOTS: usize = 32;
+
+/// Per feature and region, which targets' rules match a state, by [`StateKey`]: an ore blob
+/// reads thousands of cells but only a handful of distinct states (stone, deepslate, ...), so
+/// each rule's state-only part is worked out once per state rather than hashed per cell.
+/// Direct-mapped; bit `i` of the mask is target `i`'s answer.
+struct MatchCache([Option<(StateKey, u64)>; MATCH_SLOTS]);
+
+impl Default for MatchCache {
+    fn default() -> Self {
+        Self([None; MATCH_SLOTS])
+    }
+}
+
+impl MatchCache {
+    fn mask(
+        &mut self,
+        key: StateKey,
+        state: &BlockState,
+        targets: &[Target],
+        tags: &TagSet,
+    ) -> u64 {
+        // `StateKey::slot`'s low bits are mostly the palette entry, the same in every section;
+        // a multiplicative mix spreads the sections over the slots too.
+        let mixed = (key.slot() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59;
+        let slot = &mut self.0[mixed as usize & (MATCH_SLOTS - 1)];
+        if let Some((cached, mask)) = *slot {
+            if cached == key {
+                return mask;
+            }
+        }
+        let mask = targets
+            .iter()
+            .enumerate()
+            .fold(0u64, |mask, (index, target)| {
+                mask | (u64::from(target.rule.matches(state, tags)) << index)
+            });
+        *slot = Some((key, mask));
+        mask
+    }
+}
+
+/// What one ore feature remembers from blob to blob within one region: its targets' interned
+/// ids and its [`MatchCache`]. Both name states only within one region, so the memo is tagged
+/// with the region's serial and starts over in a new region.
+struct OreMemo {
+    /// The feature's address: features live for the whole of decoration.
+    feature: usize,
+    /// [`DecorationRegion::serial`] of the region `ids` and `matches` belong to.
+    serial: u64,
+    ids: Vec<u32>,
+    matches: MatchCache,
+}
+
+thread_local! {
+    /// The memos of the ore features this thread has placed, at most one per feature.
+    static ORE_MEMOS: RefCell<Vec<OreMemo>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The last block name a tag rule was asked about, and its answer.
@@ -189,6 +260,12 @@ impl OreFeature {
         let size_xz = 2 * (spread_ceil + max_radius);
         let size_y = 2 * (2 + max_radius);
 
+        // The scan below only asks whether some column's floor reaches `y_start`, and draws no
+        // random numbers, so when no column of the window can reach it the answer is `false`
+        // without reading any. Upper ores mostly start far above the ground.
+        if y_start > cx.region.height_bound(HeightmapType::OceanFloorWg) {
+            return false;
+        }
         for x in x_start..=x_start + size_xz {
             for z in z_start..=z_start + size_xz {
                 let Some(floor) = cx.region.height(HeightmapType::OceanFloorWg, x, z) else {
@@ -217,7 +294,10 @@ impl OreFeature {
     ) -> bool {
         let count = self.size.max(0) as usize;
         // Per sphere: centre x, y, z and radius, the radius going negative once it is swallowed.
-        let mut spheres = vec![[0f64; 4]; count];
+        // The list is kept per thread from blob to blob: a run places a hundred thousand blobs.
+        let mut spheres = SPARE_SPHERES.with(Cell::take);
+        spheres.clear();
+        spheres.resize(count, [0f64; 4]);
         for (index, sphere) in spheres.iter_mut().enumerate() {
             let along = index as f32 / self.size as f32;
             let t = f64::from(along);
@@ -251,10 +331,36 @@ impl OreFeature {
             }
         }
 
-        let mut tested = BitSet::default();
-        let mut memos: Vec<TagMemo> = vec![None; self.targets.len()];
+        let mut tested = BitSet::take();
         let mut placed = 0;
-        for [sx, sy, sz, radius] in spheres {
+        let feature = self as *const Self as usize;
+        let mut memo = ORE_MEMOS
+            .with(|memos| {
+                let mut memos = memos.borrow_mut();
+                let index = memos.iter().position(|memo| memo.feature == feature)?;
+                Some(memos.swap_remove(index))
+            })
+            .unwrap_or_else(|| OreMemo {
+                feature,
+                serial: 0,
+                ids: Vec::new(),
+                matches: MatchCache::default(),
+            });
+        if memo.serial != cx.region.serial() {
+            // The region's first blob of this feature interns the targets' states in order, as
+            // every blob would; in later blobs that interning finds them all and adds nothing.
+            memo.serial = cx.region.serial();
+            memo.ids.clear();
+            memo.ids.extend(
+                self.targets
+                    .iter()
+                    .map(|target| cx.region.intern(&target.state)),
+            );
+            memo.matches = MatchCache::default();
+        }
+        let OreMemo { ids, matches, .. } = &mut memo;
+        // Masks hold one bit per target; more than 64 targets falls back to the plain path.
+        for &[sx, sy, sz, radius] in &spheres {
             if radius < 0.0 {
                 continue;
             }
@@ -271,12 +377,14 @@ impl OreFeature {
                 }
                 for y in y_lo..=y_hi {
                     let dy = (f64::from(y) + 0.5 - sy) / radius;
-                    if dx * dx + dy * dy >= 1.0 {
+                    // A row outside the build height skips every cell, as the per-cell test
+                    // vanilla makes would; nothing in the row draws or marks `tested` first.
+                    if dx * dx + dy * dy >= 1.0 || cx.outside_build_height(y) {
                         continue;
                     }
                     for z in z_lo..=z_hi {
                         let dz = (f64::from(z) + 0.5 - sz) / radius;
-                        if dx * dx + dy * dy + dz * dz >= 1.0 || cx.outside_build_height(y) {
+                        if dx * dx + dy * dy + dz * dz >= 1.0 {
                             continue;
                         }
                         // Vanilla's index, collisions included: it strides by the box size,
@@ -289,13 +397,22 @@ impl OreFeature {
                         if !tested.insert(index) {
                             continue;
                         }
-                        if self.place_at(cx, BlockPos::new(x, y, z), &mut memos) {
+                        let pos = BlockPos::new(x, y, z);
+                        let done = if self.targets.len() <= 64 {
+                            self.place_at_cached(cx, pos, ids, matches)
+                        } else {
+                            self.place_at(cx, pos, &mut vec![None; self.targets.len()])
+                        };
+                        if done {
                             placed += 1;
                         }
                     }
                 }
             }
         }
+        ORE_MEMOS.with(|memos| memos.borrow_mut().push(memo));
+        tested.give_back();
+        SPARE_SPHERES.with(|spare| spare.set(spheres));
         placed > 0
     }
 
@@ -324,10 +441,53 @@ impl OreFeature {
             }
         }
         match chosen {
-            // `BulkSectionAccess`: straight into the section, never through `setBlock`.
             Some(index) => cx
                 .region
-                .set_block_known_shape(pos, self.targets[index].state.clone()),
+                .set_block_ref_known_shape(pos, &self.targets[index].state),
+            None => false,
+        }
+    }
+
+    /// [`Self::place_at`] with the targets' states pre-interned (`ids`, one per target) and the
+    /// rules' state-only answers cached per state. Same draws in the same order: a rule's roll
+    /// happens exactly when its state part matches, then the discard roll, as in `can_place`.
+    fn place_at_cached(
+        &self,
+        cx: &mut FeatureContext<'_, '_, '_>,
+        pos: BlockPos,
+        ids: &[u32],
+        matches: &mut MatchCache,
+    ) -> bool {
+        // `ensure_can_write` and the read's own window test in one: `cell` refuses exactly the
+        // positions outside the window (which `ensure_can_write` refuses) or the world's height
+        // (which `block_keyed` refuses), both before any draw, so the answer is the same `false`.
+        let Some(cell) = cx.region.cell(pos) else {
+            return false;
+        };
+        let mut chosen = None;
+        {
+            let region: &DecorationRegion<'_> = &*cx.region;
+            let Some((key, state)) = region.block_keyed_at(cell) else {
+                return false;
+            };
+            let mask = matches.mask(key, state, &self.targets, &cx.env.block_tags);
+            for (index, target) in self.targets.iter().enumerate() {
+                if mask >> index & 1 == 0 || !target.rule.roll(&mut *cx.random) {
+                    continue;
+                }
+                if skip_air_check(&mut *cx.random, self.discard_chance_on_air_exposure)
+                    || !is_adjacent_to_air(region, pos)
+                {
+                    chosen = Some(index);
+                    break;
+                }
+            }
+        }
+        match chosen {
+            Some(index) => {
+                cx.region.set_block_id_at(pos, cell, ids[index]);
+                true
+            }
             None => false,
         }
     }
@@ -371,7 +531,7 @@ impl OreFeature {
             }
             if let Some(index) = chosen {
                 if cx.ensure_can_write(pos) {
-                    cx.region.set_block(pos, self.targets[index].state.clone());
+                    cx.region.set_block_ref(pos, &self.targets[index].state);
                 }
             }
         }
@@ -412,10 +572,31 @@ fn is_adjacent_to_air(region: &DecorationRegion<'_>, pos: BlockPos) -> bool {
 }
 
 /// A growable bit set keyed by a signed index, like `java.util.BitSet`.
-#[derive(Default)]
 struct BitSet(Vec<u64>);
 
+thread_local! {
+    /// The last blob's sphere list, emptied, for the next blob to fill (see `place_blob`).
+    static SPARE_SPHERES: Cell<Vec<[f64; 4]>> = const { Cell::new(Vec::new()) };
+}
+
+thread_local! {
+    /// The last blob's [`BitSet`] words, emptied, for the next blob to grow into without
+    /// allocating: each of a run's blobs used to allocate and regrow its own.
+    static SPARE_WORDS: Cell<Vec<u64>> = const { Cell::new(Vec::new()) };
+}
+
 impl BitSet {
+    /// An empty set, reusing the thread's spare words.
+    fn take() -> Self {
+        let mut words = SPARE_WORDS.with(Cell::take);
+        words.clear();
+        Self(words)
+    }
+
+    fn give_back(self) {
+        SPARE_WORDS.with(|spare| spare.set(self.0));
+    }
+
     /// Sets the bit and returns whether it was clear. A negative index is never set.
     fn insert(&mut self, index: i64) -> bool {
         let Ok(index) = usize::try_from(index) else {

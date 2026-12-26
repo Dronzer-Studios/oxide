@@ -62,9 +62,9 @@ impl DiskFeature {
             while y > bottom {
                 let pos = BlockPos::new(x, y, z);
                 if self.target.test(cx, pos) {
-                    match self.provider.state(cx, pos) {
+                    match self.provider.state_cow(cx, pos) {
                         Ok(Some(state)) => {
-                            cx.region.set_block(pos, state);
+                            cx.region.set_block_ref(pos, &state);
                             if !placed_above {
                                 cx.region.mark_above_for_post_processing(pos);
                             }
