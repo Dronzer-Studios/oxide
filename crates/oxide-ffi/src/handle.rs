@@ -135,6 +135,9 @@ impl Palette {
 
 impl OxideGenerator {
     pub fn open(datapack_path: &Path, dimension_id: &str, seed: i64) -> Result<Self> {
+        crate::huge_pages::start();
+        #[cfg(feature = "live-stats")]
+        crate::live_stats::watch_memory();
         let datapack = load_datapack(datapack_path)
             .with_context(|| format!("loading datapack at {}", datapack_path.display()))?;
 

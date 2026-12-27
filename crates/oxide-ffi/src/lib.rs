@@ -13,6 +13,7 @@
 //! inherits.
 
 mod handle;
+mod huge_pages;
 #[cfg(feature = "live-stats")]
 mod live_stats;
 pub mod pack;
