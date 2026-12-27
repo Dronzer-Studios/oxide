@@ -708,10 +708,12 @@ impl<'a> SurfaceSystem<'a> {
                             continue;
                         }
                         if kind == BlockKind::DefaultFluid {
-                            // PARITY-CHECK: vanilla records the position *above* the fluid
-                            // column.
-                            water_height = y + 1;
-                            stone_depth_above = 0;
+                            // The position above the *top* of the fluid, kept on the way down: it
+                            // says how deep the floor lies. The stone depth carries through a
+                            // fluid; only air resets it.
+                            if water_height == i32::MIN {
+                                water_height = y + 1;
+                            }
                             run_bottom = i32::MAX;
                             continue;
                         }
