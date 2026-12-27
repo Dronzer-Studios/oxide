@@ -41,6 +41,7 @@ final class OxideChunkHook implements ChunkGenerationHook {
      * meaning, so only names past the cached length are read across the FFI boundary.
      */
     private final Map<OxideNative.Handle, String[]> blockNames = new ConcurrentHashMap<>();
+    private final Map<OxideNative.Handle, String[]> biomeNames = new ConcurrentHashMap<>();
     private final AtomicLong failures = new AtomicLong();
     /** Cleared the first time the engine turns out to predate {@code ChunkTarget.setSections}. */
     private volatile boolean engineTakesSections = true;
@@ -48,6 +49,31 @@ final class OxideChunkHook implements ChunkGenerationHook {
     private static final int SECTION_BLOCKS = 4096;
     private static final int MAX_LOCAL_PALETTE = 256;
     private static final int MAX_PACKED_LONGS = 512;
+
+    /**
+     * What the native side writes a chunk into. A generating thread keeps one set: allocating it
+     * per chunk cleared some 400 KiB that the native side then overwrote.
+     */
+    private static final class Buffers {
+        final int sections;
+        final MemorySegment blocks;
+        final MemorySegment biomes;
+        final MemorySegment counts;
+        final MemorySegment palettes;
+        final MemorySegment packed;
+
+        Buffers(int sections) {
+            this.sections = sections;
+            Arena arena = Arena.ofAuto();
+            this.blocks = arena.allocate((long) sections * SECTION_BLOCKS * Short.BYTES, Long.BYTES);
+            this.biomes = arena.allocate((long) sections * 64 * Short.BYTES, Long.BYTES);
+            this.counts = arena.allocate((long) sections * Short.BYTES, Long.BYTES);
+            this.palettes = arena.allocate((long) sections * MAX_LOCAL_PALETTE * Short.BYTES, Long.BYTES);
+            this.packed = arena.allocate((long) sections * MAX_PACKED_LONGS * Long.BYTES, Long.BYTES);
+        }
+    }
+
+    private static final ThreadLocal<Buffers> BUFFERS = new ThreadLocal<>();
 
     OxideChunkHook(GeneratorService service, System.Logger logger) {
         this.service = service;
@@ -79,29 +105,32 @@ final class OxideChunkHook implements ChunkGenerationHook {
         int biomeCount = 64 * (height / 16);
 
         int sections = height / 16;
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment blocks = arena.allocate((long) blockCount * Short.BYTES);
-            MemorySegment biomes = arena.allocate((long) biomeCount * Short.BYTES);
-            try {
-                handle.generateChunk(request.chunkX(), request.chunkZ(), blocks, biomes);
-            } catch (RuntimeException e) {
-                report("generation failed for chunk " + request.chunkX() + ", " + request.chunkZ(), e);
-                return HookResult.fallback(HookResult.FallbackReason.MODULE_ERROR);
-            }
-
-            // Read the palettes after generating, not before: the Rust side interns block states
-            // as it meets them, so a palette snapshot taken first can be short of what the
-            // indices above refer to.
-            String[] palette = blockPalette(handle);
-            boolean written = false;
-            if (engineTakesSections) {
-                written = writeSections(handle, target, palette, blocks, sections, arena);
-            }
-            if (!written) {
-                target.setBlocks(palette, blocks.toArray(ValueLayout.JAVA_SHORT));
-            }
-            target.setBiomes(biomePalette(handle), biomes.toArray(ValueLayout.JAVA_SHORT));
+        Buffers buffers = BUFFERS.get();
+        if (buffers == null || buffers.sections < sections) {
+            buffers = new Buffers(sections);
+            BUFFERS.set(buffers);
         }
+        MemorySegment blocks = buffers.blocks.asSlice(0, (long) blockCount * Short.BYTES);
+        MemorySegment biomes = buffers.biomes.asSlice(0, (long) biomeCount * Short.BYTES);
+        try {
+            handle.generateChunk(request.chunkX(), request.chunkZ(), blocks, biomes);
+        } catch (RuntimeException e) {
+            report("generation failed for chunk " + request.chunkX() + ", " + request.chunkZ(), e);
+            return HookResult.fallback(HookResult.FallbackReason.MODULE_ERROR);
+        }
+
+        // Read the palettes after generating, not before: the Rust side interns block states
+        // as it meets them, so a palette snapshot taken first can be short of what the
+        // indices above refer to.
+        String[] palette = blockPalette(handle);
+        boolean written = false;
+        if (engineTakesSections) {
+            written = writeSections(handle, target, palette, blocks, sections, buffers);
+        }
+        if (!written) {
+            target.setBlocks(palette, blocks.toArray(ValueLayout.JAVA_SHORT));
+        }
+        target.setBiomes(biomePalette(handle), biomes.toArray(ValueLayout.JAVA_SHORT));
         if (service.nativeDecoration()) {
             applyExtras(handle.takeChunkExtras(request.chunkX(), request.chunkZ()), target);
         }
@@ -136,10 +165,10 @@ final class OxideChunkHook implements ChunkGenerationHook {
      * false, and stops trying, if the engine's API predates {@code setSections}.
      */
     private boolean writeSections(OxideNative.Handle handle, ChunkTarget target, String[] palette,
-                                  MemorySegment blocks, int sections, Arena arena) {
-        MemorySegment counts = arena.allocate((long) sections * Short.BYTES);
-        MemorySegment palettes = arena.allocate((long) sections * MAX_LOCAL_PALETTE * Short.BYTES);
-        MemorySegment packed = arena.allocate((long) sections * MAX_PACKED_LONGS * Long.BYTES);
+                                  MemorySegment blocks, int sections, Buffers buffers) {
+        MemorySegment counts = buffers.counts.asSlice(0, (long) sections * Short.BYTES);
+        MemorySegment palettes = buffers.palettes.asSlice(0, (long) sections * MAX_LOCAL_PALETTE * Short.BYTES);
+        MemorySegment packed = buffers.packed.asSlice(0, (long) sections * MAX_PACKED_LONGS * Long.BYTES);
         handle.packSections(blocks, counts, palettes, packed);
 
         short[][] sectionPalettes = new short[sections][];
@@ -207,11 +236,17 @@ final class OxideChunkHook implements ChunkGenerationHook {
         return palette;
     }
 
-    private static String[] biomePalette(OxideNative.Handle handle) {
-        String[] palette = new String[handle.biomePaletteSize()];
-        for (int i = 0; i < palette.length; i++) {
+    private String[] biomePalette(OxideNative.Handle handle) {
+        int size = handle.biomePaletteSize();
+        String[] cached = biomeNames.get(handle);
+        if (cached != null && cached.length == size) {
+            return cached;
+        }
+        String[] palette = new String[size];
+        for (int i = 0; i < size; i++) {
             palette[i] = handle.biomePaletteName(i);
         }
+        biomeNames.merge(handle, palette, (a, b) -> a.length >= b.length ? a : b);
         return palette;
     }
 
