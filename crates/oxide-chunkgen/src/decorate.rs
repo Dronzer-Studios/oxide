@@ -77,6 +77,51 @@ impl<K: Hash + Eq + Clone, V: Clone> Bounded<K, V> {
     }
 }
 
+/// Where [`DecorationCache::work_ahead`] looks: the second and third rings around a chunk,
+/// nearest first.
+const AHEAD: [(i32, i32); 40] = [
+    (0, -2),
+    (-2, 0),
+    (2, 0),
+    (0, 2),
+    (-1, -2),
+    (1, -2),
+    (-2, -1),
+    (2, -1),
+    (-2, 1),
+    (2, 1),
+    (-1, 2),
+    (1, 2),
+    (-2, -2),
+    (2, -2),
+    (-2, 2),
+    (2, 2),
+    (0, -3),
+    (-3, 0),
+    (3, 0),
+    (0, 3),
+    (-1, -3),
+    (1, -3),
+    (-3, -1),
+    (3, -1),
+    (-3, 1),
+    (3, 1),
+    (-1, 3),
+    (1, 3),
+    (-2, -3),
+    (2, -3),
+    (-3, -2),
+    (3, -2),
+    (-3, 2),
+    (3, 2),
+    (-2, 3),
+    (2, 3),
+    (-3, -3),
+    (3, -3),
+    (-3, 3),
+    (3, 3),
+];
+
 /// Lock shards per memo: neighbouring chunks land in different shards, so threads finishing
 /// adjacent chunks rarely meet on one lock.
 const SHARDS: usize = 16;
@@ -139,10 +184,14 @@ impl<V> Memo<V> {
     /// The values at `positions`, in that order. Those another thread is computing are left for
     /// last, so this thread does all the work it can before it waits: neighbouring chunks share
     /// most of what they need, and threads that waited in order ran one after the other.
+    ///
+    /// While what is left is still being computed elsewhere, `help` is called for a unit of other
+    /// work at a time, until it answers `false`: only then does this thread sleep.
     fn get_all<const N: usize>(
         &self,
         positions: [ChunkPos; N],
         compute: impl Fn(ChunkPos) -> V,
+        mut help: impl FnMut() -> bool,
     ) -> [Arc<V>; N] {
         let slots = positions.map(|pos| self.slot(pos));
         let mut values: [Option<Arc<V>>; N] = std::array::from_fn(|_| None);
@@ -152,10 +201,20 @@ impl<V> Memo<V> {
             }
         }
         std::array::from_fn(|index| {
-            values[index]
-                .take()
-                .unwrap_or_else(|| self.fill(&slots[index], || compute(positions[index])))
+            values[index].take().unwrap_or_else(|| {
+                while slots[index].value.get().is_none() && help() {}
+                self.fill(&slots[index], || compute(positions[index]))
+            })
         })
+    }
+
+    /// Whether some thread has asked for the value at `pos` and it is still remembered.
+    fn knows(&self, pos: ChunkPos) -> bool {
+        self.shards[shard_of(pos)]
+            .lock()
+            .expect("decoration cache poisoned")
+            .entries
+            .contains_key(&pos)
     }
 
     fn get_or_compute(&self, pos: ChunkPos, compute: impl FnOnce() -> V) -> Arc<V> {
@@ -219,6 +278,10 @@ impl PackedTerrain {
     fn get(&self, pos: ChunkPos) -> Option<ChunkData> {
         let packed = self.shard(pos).entries.get(&pos).cloned();
         packed.map(|chunk| chunk.unpack())
+    }
+
+    fn holds(&self, pos: ChunkPos) -> bool {
+        self.shard(pos).entries.contains_key(&pos)
     }
 
     fn insert(&self, chunk: &ChunkData) {
@@ -315,6 +378,32 @@ impl DecorationCache {
         chunk
     }
 
+    /// One unit of work for a thread that would otherwise wait: the nearest terrain around `pos`
+    /// that nobody has asked for yet. Finishing `pos` takes the terrain two chunks around it and
+    /// finishing its neighbours takes the third ring, so what this makes is wanted next. `ring`
+    /// remembers how far the search has come. `false` once there is nothing left to make.
+    fn work_ahead(
+        &self,
+        pos: ChunkPos,
+        ring: &mut usize,
+        generate: &(dyn Fn(ChunkPos) -> ChunkData + Sync),
+    ) -> bool {
+        while let Some(&(dx, dz)) = AHEAD.get(*ring) {
+            *ring += 1;
+            let at = ChunkPos::new(pos.x + dx, pos.z + dz);
+            if self.terrain.knows(at) || self.packed.holds(at) {
+                continue;
+            }
+            let slot = self.terrain.slot(at);
+            if slot.claimed.swap(true, Ordering::Relaxed) {
+                continue;
+            }
+            self.terrain.fill(&slot, || self.load_terrain(at, generate));
+            return true;
+        }
+        false
+    }
+
     fn writes(
         &self,
         pos: ChunkPos,
@@ -337,9 +426,12 @@ impl DecorationCache {
         let around = std::array::from_fn(|index| {
             ChunkPos::new(pos.x + index as i32 % 3 - 1, pos.z + index as i32 / 3 - 1)
         });
-        let ring: [Arc<ChunkData>; 9] = self
-            .terrain
-            .get_all(around, |at| self.load_terrain(at, generate));
+        let mut ring_at = 0;
+        let ring: [Arc<ChunkData>; 9] = self.terrain.get_all(
+            around,
+            |at| self.load_terrain(at, generate),
+            || self.work_ahead(pos, &mut ring_at, generate),
+        );
         let chunks: [&ChunkData; 9] = std::array::from_fn(|index| ring[index].as_ref());
         let timer = Stopwatch::start();
         let mut region = DecorationRegion::new(pos, chunks, facts);
@@ -399,9 +491,12 @@ pub fn decorated_chunk_with_extras(
         let (dx, dz) = offset(index);
         ChunkPos::new(pos.x + dx, pos.z + dz)
     });
-    let outputs: [Arc<SourceOutput>; 9] = cache.writes.get_all(around, |source| {
-        cache.run_features(source, generate, decorator, facts)
-    });
+    let mut ring_at = 0;
+    let outputs: [Arc<SourceOutput>; 9] = cache.writes.get_all(
+        around,
+        |source| cache.run_features(source, generate, decorator, facts),
+        || cache.work_ahead(pos, &mut ring_at, generate),
+    );
     let sources: Vec<_> = outputs
         .into_iter()
         .enumerate()
@@ -680,12 +775,13 @@ mod tests {
                 })
             });
             wait_claimed.recv().unwrap();
-            let values = memo.get_all([at(0), at(1), at(2)], |pos| {
+            let compute = |pos: ChunkPos| {
                 if pos == at(2) {
                     done.send(()).unwrap();
                 }
                 pos.x
-            });
+            };
+            let values = memo.get_all([at(0), at(1), at(2)], compute, || false);
             assert_eq!(values.map(|value| *value), [100, 1, 2]);
         });
     }
