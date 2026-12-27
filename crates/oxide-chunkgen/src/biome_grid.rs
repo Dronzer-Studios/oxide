@@ -69,7 +69,8 @@ fn flat_slots(router: &NoiseRouterEvaluator) -> [bool; 5] {
     })
 }
 
-/// PARITY-CHECK: sampling at the cell's center (`cell*4 + 2`) matches vanilla's quart-position convention.
+/// Each cell takes the biome at its lowest corner (`cell * 4`), as `Climate.Sampler.sample` does:
+/// `QuartPos.toBlock(quart)` is `quart << 2`, with no offset to the centre of the cell.
 pub(crate) fn fill_biomes(
     section: &mut ChunkSection,
     pos: ChunkPos,
@@ -125,9 +126,9 @@ fn fill_section(
     // Evaluation order across slots does not matter -- every slot is a pure function of
     // position, the chunk caches only memoizing it.
     let mut nearest = |qx: usize, qy: usize, qz: usize| -> Option<&oxide_core::ResourceLocation> {
-        let block_x = pos.min_block_x() + (qx * 4) as i32 + 2;
-        let y = section_min_y + (qy * 4) as i32 + 2;
-        let block_z = pos.min_block_z() + (qz * 4) as i32 + 2;
+        let block_x = pos.min_block_x() + (qx * 4) as i32;
+        let y = section_min_y + (qy * 4) as i32;
+        let block_z = pos.min_block_z() + (qz * 4) as i32;
         let column = qz * 4 + qx;
         if !columns.filled[column] {
             for (i, slot) in COLUMN_SLOTS.iter().enumerate() {
@@ -289,9 +290,9 @@ mod tests {
                             let sample = ClimateSample::sample_in_chunk(
                                 &router,
                                 &reference_caches,
-                                pos.min_block_x() + (qx * 4) as i32 + 2,
-                                section_min_y + (qy * 4) as i32 + 2,
-                                pos.min_block_z() + (qz * 4) as i32 + 2,
+                                pos.min_block_x() + (qx * 4) as i32,
+                                section_min_y + (qy * 4) as i32,
+                                pos.min_block_z() + (qz * 4) as i32,
                             );
                             let expected = tree.nearest(sample).unwrap();
                             assert_eq!(
