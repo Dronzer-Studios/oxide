@@ -233,7 +233,11 @@ impl ImprovedNoise {
             hash_stats::record(memo.kind, reused);
             lanes.hashes[j] = memo.hashes;
         }
-        for j in 0..n {
+        let whole = n - n % LERP_LANES;
+        for start in (0..whole).step_by(LERP_LANES) {
+            lerp_lanes(&lanes, start, out);
+        }
+        for j in whole..n {
             out[j] = lerp_corners_faded(
                 &lanes.hashes[j],
                 lanes.fx[j],
@@ -441,6 +445,53 @@ fn lerp_corners_faded(h: &[u8; 8], dx: f64, dy: f64, dz: f64, t: f64, u: f64, v:
     let f0 = lerp(u, e0, e1);
     let f1 = lerp(u, e2, e3);
     lerp(v, f0, f1)
+}
+
+/// Lanes [`lerp_lanes`] takes at once.
+const LERP_LANES: usize = 8;
+
+/// [`lerp_corners_faded`] for lanes `start..start + LERP_LANES`, each step taken for every lane
+/// before the next so that the compiler can use whole vector registers. Each lane sees the same
+/// operations on the same operands in the same order, so its bits are the same.
+#[inline(always)]
+fn lerp_lanes(lanes: &LaneBlock, start: usize, out: &mut [f64; NOISE_BLOCK]) {
+    type Lanes = [f64; LERP_LANES];
+    #[inline(always)]
+    fn take(values: &[f64; NOISE_BLOCK], start: usize) -> &Lanes {
+        values[start..start + LERP_LANES].try_into().unwrap()
+    }
+    #[inline(always)]
+    fn mix(t: &Lanes, a: &Lanes, b: &Lanes) -> Lanes {
+        std::array::from_fn(|j| lerp(t[j], a[j], b[j]))
+    }
+    let hashes: &[[u8; 8]; LERP_LANES] =
+        lanes.hashes[start..start + LERP_LANES].try_into().unwrap();
+    let (fx, fy, fz) = (
+        take(&lanes.fx, start),
+        take(&lanes.fy, start),
+        take(&lanes.fz, start),
+    );
+    let less_one = |values: &Lanes| -> Lanes { std::array::from_fn(|j| values[j] - 1.0) };
+    let (gx, gy, gz) = (less_one(fx), less_one(fy), less_one(fz));
+    let dot = |corner: usize, x: &Lanes, y: &Lanes, z: &Lanes| -> Lanes {
+        let (mut a, mut b, mut c) = ([0.0; LERP_LANES], [0.0; LERP_LANES], [0.0; LERP_LANES]);
+        for j in 0..LERP_LANES {
+            [a[j], b[j], c[j]] = GRADIENT[(hashes[j][corner] & 15) as usize];
+        }
+        std::array::from_fn(|j| a[j] * x[j] + b[j] * y[j] + c[j] * z[j])
+    };
+    let (t, u, v) = (
+        take(&lanes.t, start),
+        take(&lanes.u, start),
+        take(&lanes.v, start),
+    );
+    let e0 = mix(t, &dot(0, fx, fy, fz), &dot(1, &gx, fy, fz));
+    let e1 = mix(t, &dot(2, fx, &gy, fz), &dot(3, &gx, &gy, fz));
+    let e2 = mix(t, &dot(4, fx, fy, &gz), &dot(5, &gx, fy, &gz));
+    let e3 = mix(t, &dot(6, fx, &gy, &gz), &dot(7, &gx, &gy, &gz));
+    let f0 = mix(u, &e0, &e1);
+    let f1 = mix(u, &e2, &e3);
+    out[start..start + LERP_LANES].copy_from_slice(&mix(v, &f0, &f1));
 }
 
 /// Lanes per [`ImprovedNoise::noise_block_reusing`] call.
