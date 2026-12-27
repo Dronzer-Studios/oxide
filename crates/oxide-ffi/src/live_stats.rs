@@ -142,3 +142,123 @@ fn write(seconds: f64, d: &[u64; 14]) {
         let _ = file.write_all(line.as_bytes());
     }
 }
+
+/// This thread's CPU time in nanoseconds: unlike the wall clock it stops while another thread has
+/// the core.
+fn thread_nanos() -> u64 {
+    let mut raw = [0i64; 2];
+    extern "C" {
+        fn clock_gettime(clock: i32, time: *mut i64) -> i32;
+    }
+    // SAFETY: `struct timespec` on 64-bit Linux is two words. 3 is CLOCK_THREAD_CPUTIME_ID.
+    unsafe { clock_gettime(3, raw.as_mut_ptr()) };
+    (raw[0] * 1_000_000_000 + raw[1]) as u64
+}
+
+/// A 64 MiB cycle of dependent reads, on huge pages or on 4 KiB pages.
+fn cycle(huge: bool) -> &'static mut [u32] {
+    const N: usize = 1 << 24;
+    const HUGE: usize = 2 << 20;
+    extern "C" {
+        fn madvise(at: *mut core::ffi::c_void, bytes: usize, advice: i32) -> i32;
+    }
+    let layout = std::alloc::Layout::from_size_align(N * 4, HUGE).expect("valid layout");
+    // SAFETY: the block is `N` u32s, aligned for them, never freed, and written in full below
+    // before any read. 14 and 15 are MADV_HUGEPAGE and MADV_NOHUGEPAGE.
+    let next = unsafe {
+        let at = std::alloc::alloc(layout);
+        assert!(!at.is_null());
+        madvise(at.cast(), N * 4, if huge { 14 } else { 15 });
+        std::ptr::write_bytes(at, 0, N * 4);
+        std::slice::from_raw_parts_mut(at.cast::<u32>(), N)
+    };
+    for (i, slot) in next.iter_mut().enumerate() {
+        *slot = ((i as u64 * 1_664_525 + 1_013_904_223) % N as u64) as u32;
+    }
+    next
+}
+
+/// Every 20 seconds, busy or idle, logs what memory reads cost in this thread's own CPU time.
+pub fn watch_memory() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("oxide-probe".into())
+            .spawn(|| {
+                let (small, huge) = (cycle(false), cycle(true));
+                let about = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+                let about: Vec<&str> = about.lines().take(9).collect();
+                if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open("oxide-live-stats.log") {
+                    let thp = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled").unwrap_or_default();
+                    let defrag = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag").unwrap_or_default();
+                    let _ = writeln!(file, "machine {} thp={} defrag={}", about.join("; ").replace('\t', ""), thp.trim(), defrag.trim());
+                }
+                let mut at = 1usize;
+                let mut chunks = 0;
+                loop {
+                    let mut chase = |next: &[u32]| {
+                        let start = thread_nanos();
+                        for _ in 0..50_000 {
+                            at = next[at] as usize;
+                        }
+                        std::hint::black_box(at);
+                        (thread_nanos() - start) as f64 / 5e4
+                    };
+                    let (a, b) = (chase(small), chase(huge));
+                    let start = thread_nanos();
+                    core_probe();
+                    let core = (thread_nanos() - start) as f64 / 1e6;
+                    let now = CHUNKS.load(Relaxed);
+                    let machine = machine();
+                    let line = format!(
+                        "probe {} chunks={} small_page_ns={a:.0} huge_page_ns={b:.0} core_cpu_ns={core:.2} {machine}\n",
+                        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs()),
+                        now - chunks,
+                    );
+                    chunks = now;
+                    if let Ok(mut file) =
+                        std::fs::OpenOptions::new().create(true).append(true).open("oxide-live-stats.log")
+                    {
+                        let _ = file.write_all(line.as_bytes());
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(20));
+                }
+            });
+    });
+}
+
+/// What the machine itself says: CPU ticks since boot (user, system, idle and those the host gave
+/// to somebody else), memory on huge pages, and pages the kernel had to move or scan.
+fn machine() -> String {
+    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+    let mut out = String::new();
+    if let Some(cpu) = read("/proc/stat").lines().next() {
+        let ticks: Vec<&str> = cpu.split_ascii_whitespace().skip(1).collect();
+        for (name, at) in [("user", 0), ("system", 2), ("idle", 3), ("steal", 7)] {
+            let _ = write!(out, "{name}={} ", ticks.get(at).unwrap_or(&"?"));
+        }
+    }
+    let wanted = [
+        "MemAvailable:",
+        "AnonHugePages:",
+        "SwapFree:",
+        "numa_hint_faults",
+        "pswpin",
+        "thp_fault_alloc",
+        "thp_fault_fallback",
+        "thp_collapse_alloc",
+        "balloon_inflate",
+        "compact_stall",
+    ];
+    for path in ["/proc/meminfo", "/proc/vmstat"] {
+        for line in read(path).lines() {
+            let mut fields = line.split_ascii_whitespace();
+            if let (Some(name), Some(value)) = (fields.next(), fields.next()) {
+                if wanted.contains(&name) {
+                    let _ = write!(out, "{}={value} ", name.trim_end_matches(':'));
+                }
+            }
+        }
+    }
+    out
+}
