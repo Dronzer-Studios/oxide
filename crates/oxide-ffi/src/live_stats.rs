@@ -234,7 +234,16 @@ fn machine() -> String {
     let mut out = String::new();
     if let Some(cpu) = read("/proc/stat").lines().next() {
         let ticks: Vec<&str> = cpu.split_ascii_whitespace().skip(1).collect();
-        for (name, at) in [("user", 0), ("system", 2), ("idle", 3), ("steal", 7)] {
+        for (name, at) in [
+            ("user", 0),
+            ("nice", 1),
+            ("system", 2),
+            ("idle", 3),
+            ("iowait", 4),
+            ("irq", 5),
+            ("softirq", 6),
+            ("steal", 7),
+        ] {
             let _ = write!(out, "{name}={} ", ticks.get(at).unwrap_or(&"?"));
         }
     }
@@ -260,5 +269,47 @@ fn machine() -> String {
             }
         }
     }
+    for what in ["cpu", "io", "memory"] {
+        for line in read(&format!("/proc/pressure/{what}")).lines() {
+            if let (Some(kind), Some(total)) = (line.split(' ').next(), line.split("total=").nth(1))
+            {
+                let _ = write!(out, "{what}_{kind}={total} ");
+            }
+        }
+    }
+    let (mut kind, mut sizes) = (0, [[0u64; 2]; 4]);
+    for line in read("/proc/self/smaps").lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let (Some(first), Some(second)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if !first.ends_with(':') {
+            let file = fields.nth(2).is_some_and(|inode| inode != "0");
+            kind = match (second.contains('x'), file) {
+                (false, false) => 0,
+                (true, false) => 1,
+                (true, true) => 2,
+                (false, true) => 3,
+            };
+        } else if first == "Rss:" {
+            sizes[kind][0] += second.parse::<u64>().unwrap_or(0);
+        } else if first == "AnonHugePages:" {
+            sizes[kind][1] += second.parse::<u64>().unwrap_or(0);
+        }
+    }
+    for (name, [all, huge]) in ["data", "jit_code", "file_code", "file_data"]
+        .iter()
+        .zip(sizes)
+    {
+        let _ = write!(out, "{name}_mb={}/{} ", huge / 1024, all / 1024);
+    }
+    let _ = write!(
+        out,
+        "gathered={} refused={} reason={} ",
+        crate::huge_pages::GATHERED.load(Relaxed),
+        crate::huge_pages::REFUSED.load(Relaxed),
+        crate::huge_pages::LAST_REFUSAL.load(Relaxed)
+    );
+    let _ = write!(out, "kernel={}", read("/proc/sys/kernel/osrelease").trim());
     out
 }
