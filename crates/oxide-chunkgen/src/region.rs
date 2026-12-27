@@ -33,11 +33,15 @@ const RESERVED_STATES: usize = 64;
 /// Cells in one 16x16x16 section.
 const SECTION_CELLS: usize = 4096;
 
-/// One written section's overlay, two entries per cell (as [`local_index`]) side by side so a
-/// write touches one cache line: entry `2 * cell` holds the id of the state written there plus
-/// one (0 for a cell not written), entry `2 * cell + 1` the written cell's index into `writes`,
-/// meaningful only where the id entry is nonzero.
-type SectionWrites = Box<[u32; 2 * SECTION_CELLS]>;
+/// `u32` words of a section's marks: one bit per cell, set once the cell has been written.
+const MARK_WORDS: usize = SECTION_CELLS / 32;
+
+/// One written section's overlay: [`MARK_WORDS`] words of marks, then two entries per cell (as
+/// [`local_index`]) side by side, the id of its state plus one and its place in `writes`. A
+/// cell's entries mean something only while its mark is set, so blanking a section is blanking
+/// its marks. Features read far more cells than they write, and an unwritten cell is answered
+/// from the marks alone: 512 bytes a section to keep in cache instead of 32 KiB.
+type SectionWrites = Box<[u32; MARK_WORDS + 2 * SECTION_CELLS]>;
 
 /// Overlay sections kept per thread for the next region, at most this many.
 const POOLED_SECTIONS: usize = 256;
@@ -54,7 +58,7 @@ fn take_section() -> SectionWrites {
     SECTION_POOL
         .with(|pool| pool.borrow_mut().pop())
         .unwrap_or_else(|| {
-            vec![0u32; 2 * SECTION_CELLS]
+            vec![0u32; MARK_WORDS + 2 * SECTION_CELLS]
                 .into_boxed_slice()
                 .try_into()
                 .expect("a section's overlay is two cells per block")
@@ -411,8 +415,8 @@ impl<'a> DecorationRegion<'a> {
     #[inline]
     fn written(&self, chunk_index: usize, section_index: usize, slot: usize) -> Option<u32> {
         let cells = self.overlay[chunk_index * self.sections + section_index].as_deref()?;
-        let id = cells[2 * (slot & (SECTION_CELLS - 1))];
-        (id != 0).then(|| id - 1)
+        let slot = slot & (SECTION_CELLS - 1);
+        (cells[slot / 32] >> (slot % 32) & 1 != 0).then(|| cells[MARK_WORDS + 2 * slot] - 1)
     }
 
     /// `pos` located once for [`Self::block_keyed_at`] and [`Self::set_block_id_at`], or `None`
@@ -685,12 +689,15 @@ impl<'a> DecorationRegion<'a> {
                 .retain(|entity| entity.pos != pos || entity.block == *block);
         }
         let (chunk_index, section_index, slot) = cell;
-        let at = 2 * (slot & (SECTION_CELLS - 1));
+        let slot = slot & (SECTION_CELLS - 1);
+        let at = MARK_WORDS + 2 * slot;
         let cells = self.overlay[chunk_index * self.sections + section_index]
             .get_or_insert_with(take_section);
-        if cells[at] != 0 {
+        let (word, mark) = (slot / 32, 1u32 << (slot % 32));
+        if cells[word] & mark != 0 {
             self.writes[cells[at + 1] as usize].1 = id;
         } else {
+            cells[word] |= mark;
             cells[at + 1] = self.writes.len() as u32;
             if self.writes.len() == self.writes.capacity() {
                 // Past the reserved room: double it in one step and map its pages up front.
@@ -936,27 +943,17 @@ impl<'a> DecorationRegion<'a> {
         (owned, std::mem::take(&mut self.extras))
     }
 
-    /// Hands the overlay's sections back to the thread's pool, clearing just the id entries
-    /// `writes` names (every nonzero id entry is one of them). Leaves the overlay empty.
+    /// Hands the overlay's sections back to the thread's pool with their marks cleared. Leaves
+    /// the overlay empty.
     fn recycle_overlay(&mut self) {
-        for index in 0..self.writes.len() {
-            let pos = self.writes[index].0;
-            let Some((chunk_index, section_index, slot)) = self.locate(pos) else {
-                continue;
-            };
-            let section = &mut self.overlay[chunk_index * self.sections + section_index];
-            if let Some(cells) = section.as_mut() {
-                cells[2 * (slot & (SECTION_CELLS - 1))] = 0;
-            }
-        }
         // `try_with`: a region dropped while its thread is torn down just frees its sections.
         let _ = SECTION_POOL.try_with(|pool| {
             let mut pool = pool.borrow_mut();
             for section in self.overlay.iter_mut() {
-                let Some(cells) = section.take() else {
+                let Some(mut cells) = section.take() else {
                     continue;
                 };
-                debug_assert!(cells.iter().step_by(2).all(|&id| id == 0));
+                cells[..MARK_WORDS].fill(0);
                 if pool.len() < POOLED_SECTIONS {
                     pool.push(cells);
                 }
