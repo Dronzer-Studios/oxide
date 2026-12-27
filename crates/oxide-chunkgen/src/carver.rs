@@ -282,7 +282,7 @@ fn carve_room(
         z,
         horizontal_radius,
         vertical_radius,
-        floor_level,
+        Skip::Cave { floor_level },
         mask,
         aquifer,
     );
@@ -415,16 +415,14 @@ fn carve_tunnel(
             z,
             horizontal_radius * horizontal_multiplier,
             vertical_radius * vertical_multiplier,
-            floor_level,
+            Skip::Cave { floor_level },
             mask,
             aquifer.as_deref_mut(),
         );
     }
 }
 
-/// `CanyonWorldCarver#carve` plus `doCarve`, minus the per-height width factors, which shape a
-/// ravine's walls. PARITY-CHECK: `initWidthFactors` is not ported yet, so ravines come out with
-/// straight walls instead of vanilla's rippled ones.
+/// `CanyonWorldCarver#carve` plus `doCarve`.
 #[allow(clippy::too_many_arguments)]
 fn carve_canyon(
     chunk: &mut Target,
@@ -450,6 +448,8 @@ fn carve_canyon(
 
     let tunnel_seed = random.next_long();
     let mut walk = LegacyRandom::new(tunnel_seed);
+    // Drawn before the walk, from the same random: leaving it out moves every later step.
+    let width_factors = canyon_width_factors(world.height(), config, &mut walk);
     let mut y_rota = 0.0f32;
     let mut x_rota = 0.0f32;
 
@@ -492,12 +492,29 @@ fn carve_canyon(
             z,
             horizontal_radius,
             vertical_radius,
-            // A canyon has no floor cut-off; -1.0 lets the whole ellipsoid carve.
-            -1.0,
+            Skip::Canyon(&width_factors),
             mask,
             aquifer.as_deref_mut(),
         );
     }
+}
+
+/// `CanyonWorldCarver#initWidthFactors`: how much narrower the ravine is at each height, which
+/// ripples its walls.
+fn canyon_width_factors(
+    height: i32,
+    config: &CanyonCarverConfig,
+    random: &mut LegacyRandom,
+) -> Vec<f32> {
+    let mut factor = 1.0f32;
+    (0..height)
+        .map(|y_index| {
+            if y_index == 0 || random.next_int_bounded(config.shape.width_smoothness) == 0 {
+                factor = 1.0 + random.next_float() * random.next_float();
+            }
+            factor * factor
+        })
+        .collect()
 }
 
 /// `CanyonWorldCarver#updateVerticalRadius`.
@@ -508,10 +525,10 @@ fn update_vertical_radius(
     distance: i32,
     current_step: i32,
 ) -> f64 {
-    let progress = 1.0 - (2 * current_step - distance).abs() as f32 / distance as f32;
+    let progress = 1.0 - (0.5 - current_step as f32 / distance as f32).abs() * 2.0;
     let factor = config.shape.vertical_radius_default_factor
         + config.shape.vertical_radius_center_factor * progress;
-    vertical_radius * factor as f64 * (random.next_float() * 0.25 + 0.75) as f64
+    factor as f64 * vertical_radius * (random.next_float() * 0.25 + 0.75) as f64
 }
 
 /// `WorldCarver#canReach`: gives up on a tunnel once it can no longer reach this chunk.
@@ -532,6 +549,16 @@ fn can_reach(
     dx * dx + dz * dz - remaining * remaining <= reach * reach
 }
 
+/// Which blocks of an ellipsoid stay: each carver's own `shouldSkip`.
+#[derive(Clone, Copy)]
+enum Skip<'a> {
+    Cave {
+        floor_level: f64,
+    },
+    /// Width factors by height above the bottom of the world.
+    Canyon(&'a [f32]),
+}
+
 /// `WorldCarver#carveEllipsoid`.
 #[allow(clippy::too_many_arguments)]
 fn carve_ellipsoid(
@@ -544,7 +571,7 @@ fn carve_ellipsoid(
     z: f64,
     horizontal_radius: f64,
     vertical_radius: f64,
-    floor_level: f64,
+    skip: Skip,
     mask: &mut CarvingMask,
     mut aquifer: Option<&mut crate::aquifer::Aquifer>,
 ) {
@@ -604,8 +631,16 @@ fn carve_ellipsoid(
                 } else {
                     (world_y as f64 - 0.5 - y) / vertical_radius
                 };
-                // CaveWorldCarver::shouldSkip
-                if yd <= floor_level || xd * xd + yd * yd + zd * zd >= 1.0 {
+                let skipped = match skip {
+                    Skip::Cave { floor_level } => {
+                        yd <= floor_level || xd * xd + yd * yd + zd * zd >= 1.0
+                    }
+                    Skip::Canyon(factors) => {
+                        let factor = factors[(world_y - world.min_y() - 1) as usize] as f64;
+                        (xd * xd + zd * zd) * factor + yd * yd / 6.0 >= 1.0
+                    }
+                };
+                if skipped {
                     continue;
                 }
                 if mask.get(local_x as usize, world_y, local_z as usize) {
