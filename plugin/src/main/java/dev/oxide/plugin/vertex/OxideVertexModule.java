@@ -1,6 +1,7 @@
 package dev.oxide.plugin.vertex;
 
 import dev.oxide.plugin.generator.GeneratorService;
+import dev.oxide.plugin.share.ShareServer;
 import dev.vertex.engine.api.ChunkStage;
 import dev.vertex.engine.api.ModuleContext;
 import dev.vertex.engine.api.VertexModule;
@@ -56,6 +57,13 @@ public final class OxideVertexModule implements VertexModule {
         if (this.service.nativeDecoration()) {
             stages.add(ChunkStage.FEATURES);
         }
-        context.registerChunkGeneration(new OxideChunkHook(this.service, logger), stages);
+        context.registerChunkGeneration(new OxideChunkHook(this.service, logger, ShareServer.start(this.service, logger)), stages);
+        if (Boolean.parseBoolean(this.service.setting("native-light", "true"))) {
+            try {
+                context.registerChunkLighter(new OxideLighter(this.service));
+            } catch (NoSuchMethodError | AbstractMethodError e) {
+                logger.log(System.Logger.Level.INFO, "this Vertex Engine lights new chunks itself; a newer one lets oxide do it");
+            }
+        }
     }
 }

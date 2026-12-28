@@ -42,3 +42,18 @@ dimension-override: ""
 # ores and little else. Needs tags/ and block_facts.tsv in the datapack tree -- see
 # docs/REFERENCE_DATA.md. The server refuses to open the generator if they are missing.
 native-decoration: false
+
+# Generate terrain faster by computing less noise deep inside solid ground and open air. About 0.2%
+# of blocks then differ from vanilla, mostly the surface by one block. Chunks made before and after
+# changing this may not line up by a block at the seam.
+fast-terrain: false
+
+# Light new chunks with Oxide's engine instead of the server's. Vertex Engine servers only.
+native-light: true
+
+# Let other machines generate chunks for this server. 0 is off; otherwise the TCP port helpers
+# connect to. Vertex Engine servers only. A helper runs this same jar:
+#   java -jar Oxide.jar <server address>:<port> --key-file share.key
+# with a copy of the share.key made next to this file on first start. Whoever has the key can
+# send chunks to this server, so give it only to machines you trust.
+share-port: 0

@@ -69,17 +69,39 @@ public final class GeneratorService {
         return Boolean.parseBoolean(host.setting("native-decoration", "false"));
     }
 
+    /** The native library, loaded on first use. */
+    public synchronized OxideNative nativeLibrary() {
+        if (nativeLib == null) {
+            nativeLib = new OxideNative(resolveLibraryPath());
+        }
+        return nativeLib;
+    }
+
+    /** A setting of the host this service runs in. */
+    public String setting(String key, String fallback) {
+        return host.setting(key, fallback);
+    }
+
+    public Path dataDirectory() {
+        return host.dataDirectory();
+    }
+
+    /** Whether terrain may differ slightly from vanilla's to generate faster ({@code fast-terrain}). */
+    public boolean fastTerrain() {
+        return Boolean.parseBoolean(host.setting("fast-terrain", "false"));
+    }
+
     public synchronized OxideNative.Handle openHandle(long seed, String dimensionId) {
         String key = dimensionId + "@" + seed;
         OxideNative.Handle existing = openHandles.get(key);
         if (existing != null) {
             return existing;
         }
-        if (nativeLib == null) {
-            nativeLib = new OxideNative(resolveLibraryPath());
-        }
         Path datapack = resolveDatapackPath();
-        OxideNative.Handle handle = nativeLib.open(datapack.toString(), dimensionId, seed);
+        OxideNative.Handle handle = nativeLibrary().open(datapack.toString(), dimensionId, seed);
+        if (fastTerrain()) {
+            handle.setFastTerrain(true);
+        }
         if (nativeDecoration()) {
             handle.setDecoration(true);
         }
@@ -100,7 +122,7 @@ public final class GeneratorService {
      * piece: a pack root needs a {@code version.json} (or a {@code pack.mcmeta} carrying a
      * DataVersion) and a {@code data/&lt;namespace&gt;/} tree. See docs/REFERENCE_DATA.md.
      */
-    private Path resolveDatapackPath() {
+    public Path resolveDatapackPath() {
         String configured = host.setting("datapack-path", "");
         Path dataFolder = host.dataDirectory().toAbsolutePath();
         if (configured == null || configured.isBlank()) {
