@@ -120,6 +120,11 @@ pub fn apply_carvers(
             // Borrowed, not moved out element by element: the configs are large.
             let carvers = carvers_at(source);
             for (index, carver) in carvers.iter().enumerate() {
+                let kind = match carver {
+                    ConfiguredCarver::NetherCave { .. } => CaveKind::Nether,
+                    _ => CaveKind::Overworld,
+                };
+                chunk.set_kind(kind);
                 random.set_large_feature_seed(
                     world.seed.wrapping_add(index as i64),
                     source.x,
@@ -133,6 +138,7 @@ pub fn apply_carvers(
                                 pos,
                                 world,
                                 config,
+                                kind,
                                 &mut random,
                                 source,
                                 &mut mask,
@@ -160,6 +166,43 @@ pub fn apply_carvers(
     }
 }
 
+/// Where `NetherWorldCarver` departs from `CaveWorldCarver`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaveKind {
+    Overworld,
+    Nether,
+}
+
+impl CaveKind {
+    /// `getCaveBound`.
+    fn cave_bound(self) -> i32 {
+        match self {
+            Self::Overworld => 15,
+            Self::Nether => 10,
+        }
+    }
+
+    /// `getYScale`: of a cave's first tunnels, not of the two one splits into.
+    fn y_scale(self) -> f64 {
+        match self {
+            Self::Overworld => 1.0,
+            Self::Nether => 5.0,
+        }
+    }
+
+    /// `getThickness`.
+    fn thickness(self, random: &mut LegacyRandom) -> f32 {
+        match self {
+            Self::Overworld => cave_thickness(random),
+            Self::Nether => (random.next_float() * 2.0 + random.next_float()) * 2.0,
+        }
+    }
+}
+
+/// `NetherWorldCarver#carveBlock`: lava up to this many blocks above the bottom of generation,
+/// in place of the carver's configured `lava_level`.
+const NETHER_LAVA_DEPTH: i32 = 31;
+
 /// `CaveWorldCarver#carve`.
 #[allow(clippy::too_many_arguments)]
 fn carve_cave(
@@ -167,6 +210,7 @@ fn carve_cave(
     pos: ChunkPos,
     world: &CarverWorld,
     config: &CaveCarverConfig,
+    kind: CaveKind,
     random: &mut LegacyRandom,
     source: ChunkPos,
     mask: &mut CarvingMask,
@@ -175,7 +219,7 @@ fn carve_cave(
     let max_distance = (CARVER_RANGE * 2 - 1) * 16;
     // Nested nextInt is vanilla's own shape: it biases hard toward few caves. Split into
     // statements because the draws must happen inside-out, in this order.
-    let bound_inner = random.next_int_bounded(15) + 1;
+    let bound_inner = random.next_int_bounded(kind.cave_bound()) + 1;
     let bound_outer = random.next_int_bounded(bound_inner) + 1;
     let cave_count = random.next_int_bounded(bound_outer);
 
@@ -213,7 +257,7 @@ fn carve_cave(
         for _ in 0..tunnels {
             let horizontal_rotation = random.next_float() * std::f32::consts::TAU;
             let vertical_rotation = (random.next_float() - 0.5) / 4.0;
-            let thickness = cave_thickness(random);
+            let thickness = kind.thickness(random);
             let distance = max_distance - random.next_int_bounded(max_distance / 4);
             let tunnel_seed = random.next_long();
             carve_tunnel(
@@ -232,7 +276,7 @@ fn carve_cave(
                 vertical_rotation,
                 0,
                 distance,
-                1.0,
+                kind.y_scale(),
                 floor_level,
                 mask,
                 aquifer.as_deref_mut(),
@@ -592,7 +636,12 @@ fn carve_ellipsoid(
     let min_z = ((z - horizontal_radius).floor() as i32 - chunk_min_z - 1).max(0);
     let max_z = ((z + horizontal_radius).floor() as i32 - chunk_min_z).min(15);
 
-    let lava_level = world.resolve_anchor(&config.lava_level);
+    let nether = chunk.kind == CaveKind::Nether;
+    let lava_level = if nether {
+        world.min_y() + NETHER_LAVA_DEPTH
+    } else {
+        world.resolve_anchor(&config.lava_level)
+    };
 
     // `zd` depends only on the column's z and `yd` only on the height, so each is computed once
     // per ellipsoid instead of once per column or block: the same expressions on the same
@@ -657,6 +706,8 @@ fn carve_ellipsoid(
                 // checked first exactly as getCarveState does.
                 let carved = if world_y <= lava_level {
                     Carved::CarverLava
+                } else if nether {
+                    Carved::CaveAir
                 } else {
                     match aquifer.as_deref_mut() {
                         Some(aquifer) => match aquifer.compute_kind(world_x, world_y, world_z, 0.0)
@@ -810,6 +861,8 @@ enum Carved {
     AquiferAir = 2,
     AquiferSea = 3,
     AquiferLava = 4,
+    /// What a nether cave leaves, aquifer or not.
+    CaveAir = 5,
 }
 
 const NOT_INTERNED: u32 = u32::MAX;
@@ -820,7 +873,7 @@ struct SectionCache {
     /// `can_replace` per palette index, for the prefix of the palette classified so far.
     replaceable: Vec<bool>,
     /// Palette index of each [`Carved`] state in this section, once it has been written here.
-    written: [u32; 5],
+    written: [u32; 6],
 }
 
 /// The chunk being carved, plus per-section palette caches so the per-block path compares and
@@ -830,6 +883,8 @@ struct Target<'c> {
     sections: Vec<SectionCache>,
     lava: BlockState,
     air: BlockState,
+    cave_air: BlockState,
+    kind: CaveKind,
 }
 
 impl<'c> Target<'c> {
@@ -837,7 +892,7 @@ impl<'c> Target<'c> {
         let sections = (0..chunk.sections.len())
             .map(|_| SectionCache {
                 replaceable: Vec::new(),
-                written: [NOT_INTERNED; 5],
+                written: [NOT_INTERNED; 6],
             })
             .collect();
         Self {
@@ -845,13 +900,40 @@ impl<'c> Target<'c> {
             sections,
             lava: BlockState::new(ResourceLocation::minecraft("lava")).with_property("level", "0"),
             air: BlockState::new(ResourceLocation::minecraft("air")),
+            cave_air: BlockState::new(ResourceLocation::minecraft("cave_air")),
+            kind: CaveKind::Overworld,
+        }
+    }
+
+    /// Which blocks may go depends on the kind, so switching forgets what was classified.
+    fn set_kind(&mut self, kind: CaveKind) {
+        if self.kind != kind {
+            self.kind = kind;
+            for section in &mut self.sections {
+                section.replaceable.clear();
+            }
         }
     }
 }
 
 /// PARITY-CHECK: stands in for vanilla's `replaceable` block tag -- see the module doc.
-fn is_replaceable(state: &BlockState) -> bool {
+fn is_replaceable(state: &BlockState, kind: CaveKind) -> bool {
     let name = state.name.path();
+    if kind == CaveKind::Nether {
+        // `#minecraft:nether_carver_replaceables`, as far as the nether's surface rules reach.
+        return matches!(
+            name,
+            "netherrack"
+                | "basalt"
+                | "blackstone"
+                | "crimson_nylium"
+                | "warped_nylium"
+                | "nether_wart_block"
+                | "warped_wart_block"
+                | "soul_sand"
+                | "soul_soil"
+        );
+    }
     name != "air" && name != "bedrock" && name != "water" && name != "lava"
 }
 
@@ -864,13 +946,14 @@ fn can_replace(target: &mut Target, world: &CarverWorld, x: usize, y: i32, z: us
     };
     let local_y = (y - world.min_y()).rem_euclid(16) as usize;
     let palette_index = section.block_states.indices()[local_index(x, local_y, z)] as usize;
+    let kind = target.kind;
     let cache = &mut target.sections[index];
     if palette_index >= cache.replaceable.len() {
         let palette = section.block_states.palette();
         let known = cache.replaceable.len();
         cache
             .replaceable
-            .extend(palette[known..].iter().map(is_replaceable));
+            .extend(palette[known..].iter().map(|s| is_replaceable(s, kind)));
     }
     cache.replaceable[palette_index]
 }
@@ -905,6 +988,7 @@ fn set_block(
         let state = match (carved, aquifer) {
             (Carved::CarverLava, _) => target.lava.clone(),
             (Carved::Air, _) => target.air.clone(),
+            (Carved::CaveAir, _) => target.cave_air.clone(),
             (Carved::AquiferAir, Some(aquifer)) => aquifer.block_for(FluidKind::Air),
             (Carved::AquiferSea, Some(aquifer)) => aquifer.block_for(FluidKind::Sea),
             (Carved::AquiferLava, Some(aquifer)) => aquifer.block_for(FluidKind::Lava),

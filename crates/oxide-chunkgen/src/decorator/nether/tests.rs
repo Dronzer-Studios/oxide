@@ -74,6 +74,7 @@ fn env_with(block_tags: TagSet, behaviours: Box<dyn BlockBehaviours>) -> Environ
         facts: facts(),
         seed: 0,
         sea_level: 32,
+        generated: None,
         behaviours,
         placed: HashMap::new(),
         biome_climate: HashMap::new(),

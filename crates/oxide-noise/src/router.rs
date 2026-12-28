@@ -173,12 +173,25 @@ impl NoiseRouterEvaluator {
         let mut noises = Vec::with_capacity(noise_param_registry.len());
         let mut noise_index = HashMap::with_capacity(noise_param_registry.len());
         for (id, params) in noise_param_registry.iter() {
-            let mut noise_random = factory.from_hash_of(&id.to_string());
-            let noise = NormalNoise::create(
-                &mut noise_random,
-                params.first_octave,
-                params.amplitudes.clone(),
-            );
+            // `RandomState.NoiseWiringHelper.visitNoise`: the nether's two climate noises are
+            // seeded off the world seed the old way, whatever random the settings pick.
+            let legacy_offset = match (id.namespace(), id.path()) {
+                ("minecraft", "nether/temperature") => Some(0),
+                ("minecraft", "nether/vegetation") => Some(1),
+                _ => None,
+            };
+            let noise = match legacy_offset {
+                Some(offset) => NormalNoise::create_legacy_nether_biome(
+                    &mut WorldRandom::new(seed.wrapping_add(offset), true),
+                    params.first_octave,
+                    params.amplitudes.clone(),
+                ),
+                None => NormalNoise::create(
+                    &mut factory.from_hash_of(&id.to_string()),
+                    params.first_octave,
+                    params.amplitudes.clone(),
+                ),
+            };
             noise_index.insert(id.clone(), noises.len() as u32);
             noises.push(noise);
         }

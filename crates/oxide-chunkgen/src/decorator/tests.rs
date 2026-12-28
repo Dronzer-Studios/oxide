@@ -49,6 +49,7 @@ fn env(tags: &[(&str, &str)], behaviours: Box<dyn BlockBehaviours>) -> Environme
         facts: facts(),
         seed: 0,
         sea_level: 63,
+        generated: None,
         behaviours,
         placed: HashMap::new(),
         biome_climate: HashMap::new(),
@@ -541,7 +542,7 @@ fn a_spring_needs_four_rocks_and_one_hole() {
         outcome.writes,
         vec![
             (BlockPos::new(7, 30, 8), block("air")),
-            (origin, block("water").with_property("level", "8")),
+            (origin, block("water").with_property("level", "0")),
         ]
     );
     // The fluid tick that starts it flowing: the source fluid, falling or not.

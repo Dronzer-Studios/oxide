@@ -21,12 +21,14 @@ use anyhow::{anyhow, Context, Result};
 
 use oxide_biome::BiomeSearchTree;
 use oxide_chunkgen::{
-    decorated_chunk_with_extras, generate_chunk, BiomeDecorator, BiomeTemperatures, CarverSetup,
-    ChunkExtras, DecorationCache,
+    decorated_chunk_with_extras, generate_chunk_in_level, BiomeDecorator, BiomeTemperatures,
+    CarverSetup, ChunkExtras, DecorationCache,
 };
 use oxide_core::HeightmapType;
 use oxide_core::{ChunkData, ChunkPos, ResourceLocation};
-use oxide_datapack::{load_datapack, BiomeSource, MultiNoiseSource, NoiseGeneratorSettings};
+use oxide_datapack::{
+    load_datapack, BiomeSource, DimensionTypeRef, MultiNoiseSource, NoiseGeneratorSettings,
+};
 use oxide_noise::NoiseRouterEvaluator;
 
 /// Distinguishes generators so a cached `ChunkCaches` cannot be reused across worlds.
@@ -49,6 +51,8 @@ thread_local! {
 pub struct OxideGenerator {
     id: u64,
     settings: NoiseGeneratorSettings,
+    /// Blocks from the bottom of the level to its top; at least what `settings` generates.
+    level_height: i32,
     default_block_name: CString,
     default_fluid_name: CString,
     router: NoiseRouterEvaluator,
@@ -233,7 +237,8 @@ impl OxideGenerator {
         } else {
             BiomeDecorator::new(&datapack, &possible_biomes, seed, settings.sea_level)
                 .map(|decorator| Decoration {
-                    decorator,
+                    decorator: decorator
+                        .with_generated_range(settings.noise.min_y, settings.noise.height),
                     cache: DecorationCache::new(
                         TERRAIN_CACHE_CHUNKS,
                         WRITE_CACHE_CHUNKS,
@@ -243,8 +248,21 @@ impl OxideGenerator {
                 .map_err(|e| format!("{e:#}"))
         };
 
+        // The level can be taller than what its generator fills; the nether is 256 over 128. One
+        // that starts lower is left at the generator's shape, which the server then refuses.
+        let level = match &dimension.dimension_type {
+            DimensionTypeRef::Inline(inline) => Some(&**inline),
+            DimensionTypeRef::Reference(id) => datapack.dimension_types.get(id),
+        };
+        let level_height = level
+            .filter(|level| level.min_y == settings.noise.min_y)
+            .map_or(settings.noise.height, |level| {
+                level.height.max(settings.noise.height)
+            });
+
         Ok(Self {
             id: NEXT_GENERATOR_ID.fetch_add(1, Ordering::Relaxed),
+            level_height,
             settings,
             default_block_name,
             default_fluid_name,
@@ -284,7 +302,7 @@ impl OxideGenerator {
     }
 
     pub fn height(&self) -> i32 {
-        self.settings.noise.height
+        self.level_height
     }
 
     pub fn sea_level(&self) -> i32 {
@@ -486,13 +504,14 @@ impl OxideGenerator {
             carvers_at: &carvers_at,
         };
 
-        generate_chunk(
+        generate_chunk_in_level(
             pos,
             &self.settings,
             &self.router,
             self.biome_tree.as_ref(),
             &self.biome_temperatures,
             Some(&carver_setup),
+            self.level_height,
         )
     }
 

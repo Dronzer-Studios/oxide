@@ -152,6 +152,7 @@ fn env() -> Environment {
         facts: facts(),
         seed: 4242,
         sea_level: 63,
+        generated: None,
         behaviours: Box::new(NoBlockBehaviours),
         placed: HashMap::new(),
         biome_climate: HashMap::new(),

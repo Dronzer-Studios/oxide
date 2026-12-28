@@ -6,10 +6,7 @@
 //! (bonemeal) destroys the blocks it replaces and is left unsupported, see the module doc of
 //! [`super`].
 //!
-//! PARITY-CHECK: vanilla refuses a natural fungus whose top would reach `getGenDepth`, which this
-//! port reads as the region's world height (`max_y - min_y`); in the Nether that is 128 for both
-//! the dimension and its noise settings. Confirm against a real 26.2 run if a pack gives the
-//! two different values.
+//! A natural fungus whose top would reach `getGenDepth` (128 in the nether) is refused.
 
 use anyhow::{Context, Result};
 use oxide_core::{BlockPos, BlockState, RandomSource, ResourceLocation};
@@ -67,7 +64,8 @@ impl HugeFungusFeature {
         if cx.random.next_int_bounded(12) == 0 {
             height *= 2;
         }
-        let depth = cx.region.max_y() - cx.region.min_y();
+        // `getGenDepth`: what the generator fills, not the level's taller 256.
+        let depth = cx.bounds().height;
         if origin.y + height + 1 >= depth {
             return false;
         }

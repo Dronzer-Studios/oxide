@@ -85,6 +85,9 @@ pub struct Environment {
     pub facts: BlockFacts,
     pub seed: i64,
     pub sea_level: i32,
+    /// The range the generator fills, which a level may be taller than: what vertical anchors
+    /// resolve against. `None` is the whole level.
+    pub generated: Option<WorldBounds>,
     pub behaviours: Box<dyn BlockBehaviours>,
     /// Every placed feature a biome lists, compiled, by registry id. Feature families that
     /// reference another placed feature by id (rather than inline) look it up here.
@@ -236,9 +239,17 @@ impl FeatureContext<'_, '_, '_> {
     }
 
     pub fn bounds(&self) -> WorldBounds {
-        WorldBounds {
+        let level = WorldBounds {
             min_y: self.region.min_y(),
             height: self.region.max_y() - self.region.min_y(),
+        };
+        // `WorldGenerationContext`: the higher bottom and the smaller height of the two.
+        match self.env.generated {
+            Some(generated) => WorldBounds {
+                min_y: level.min_y.max(generated.min_y),
+                height: level.height.min(generated.height),
+            },
+            None => level,
         }
     }
 

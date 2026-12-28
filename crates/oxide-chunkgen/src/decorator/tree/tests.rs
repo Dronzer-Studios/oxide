@@ -84,6 +84,7 @@ fn environment(facts: BlockFacts, block_tags: TagSet) -> Environment {
         facts,
         seed: 0,
         sea_level: 63,
+        generated: None,
         behaviours: Box::new(NoBlockBehaviours),
         placed: HashMap::new(),
         biome_climate: HashMap::new(),

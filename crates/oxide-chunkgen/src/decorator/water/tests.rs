@@ -113,6 +113,7 @@ fn env() -> Environment {
         facts: facts(),
         seed: 0,
         sea_level: 63,
+        generated: None,
         placed: HashMap::new(),
         biome_climate: HashMap::new(),
         biome_features: Default::default(),

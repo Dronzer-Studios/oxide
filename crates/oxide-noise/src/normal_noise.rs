@@ -21,7 +21,22 @@ impl NormalNoise {
     pub fn create(random: &mut WorldRandom, first_octave: i32, amplitudes: Vec<f64>) -> Self {
         let first = PerlinNoise::create(random, first_octave, amplitudes.clone());
         let second = PerlinNoise::create(random, first_octave, amplitudes.clone());
+        Self::from_pair(first, second, &amplitudes)
+    }
 
+    /// Vanilla's `createLegacyNetherBiome`: both halves drawn one after the other from `random`
+    /// the pre-1.18 way. Only the nether's temperature and vegetation noises use it.
+    pub fn create_legacy_nether_biome(
+        random: &mut WorldRandom,
+        first_octave: i32,
+        amplitudes: Vec<f64>,
+    ) -> Self {
+        let first = PerlinNoise::create_legacy(random, first_octave, amplitudes.clone());
+        let second = PerlinNoise::create_legacy(random, first_octave, amplitudes.clone());
+        Self::from_pair(first, second, &amplitudes)
+    }
+
+    fn from_pair(first: PerlinNoise, second: PerlinNoise, amplitudes: &[f64]) -> Self {
         let mut min_octave: Option<i32> = None;
         let mut max_octave: Option<i32> = None;
         for (i, &amplitude) in amplitudes.iter().enumerate() {

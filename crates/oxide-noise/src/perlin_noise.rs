@@ -3,6 +3,7 @@
 
 use crate::improved_noise::{wrap_coordinate, HashKind, ImprovedNoise, NOISE_BLOCK};
 use crate::random::WorldRandom;
+use oxide_core::RandomSource;
 
 #[derive(Debug, Clone)]
 pub struct PerlinNoise {
@@ -47,28 +48,18 @@ impl PerlinNoise {
         }
     }
 
-    /// Vanilla's `createLegacyForBlendedNoise`: the pre-1.18 initialisation path, where every
-    /// octave is drawn *sequentially* from one random rather than by name from a positional
-    /// factory. Order matters and is not the array order -- the zero octave (index
-    /// `-first_octave`) is constructed first, then the rest walk downwards from
-    /// `zero_octave_index - 1` to 0. Ported 2026-08-23 from decompiled 26.2 `PerlinNoise`'s
-    /// `useNewInitialization == false` branch.
-    ///
-    /// Vanilla also skips a zero-amplitude octave by burning 262 RNG draws
-    /// (`PerlinNoise.skipOctave`). Every caller here passes a contiguous all-ones amplitude
-    /// list (that is what `IntStream.rangeClosed` produces), so that branch is unreachable and
-    /// is asserted rather than modelled -- implementing it would mean guessing at
-    /// `consumeCount`'s per-flavour draw width without a test to pin it.
-    pub fn create_legacy_for_blended_noise(
+    /// Vanilla's `useNewInitialization == false` branch, behind `createLegacyForBlendedNoise` and
+    /// `createLegacyForLegacyNetherBiome`: every octave is drawn *sequentially* from one random
+    /// rather than by name from a positional factory. Order matters and is not the array order
+    /// -- the zero octave (index `-first_octave`) is constructed first, then the rest walk
+    /// downwards from `zero_octave_index - 1` to 0. An octave with no amplitude, or past the end
+    /// of the amplitudes, still burns the draws it would have made (`skipOctave`).
+    pub fn create_legacy(
         random: &mut WorldRandom,
         first_octave: i32,
         amplitudes: Vec<f64>,
     ) -> Self {
-        debug_assert!(
-            amplitudes.iter().all(|&a| a != 0.0),
-            "zero-amplitude octaves need vanilla's skipOctave draw, which is not modelled"
-        );
-
+        const SKIPPED_OCTAVE_DRAWS: i32 = 262;
         let octaves = amplitudes.len();
         let zero_octave_index = -first_octave;
         let mut noise_levels: Vec<Option<ImprovedNoise>> = vec![None; octaves];
@@ -83,8 +74,10 @@ impl PerlinNoise {
             noise_levels[zero_octave_index as usize] = Some(zero_octave);
         }
         for i in (0..zero_octave_index).rev() {
-            if (i as usize) < octaves {
+            if amplitudes.get(i as usize).is_some_and(|&a| a != 0.0) {
                 noise_levels[i as usize] = Some(ImprovedNoise::new(random));
+            } else {
+                random.consume(SKIPPED_OCTAVE_DRAWS);
             }
         }
 
@@ -194,6 +187,16 @@ impl PerlinNoise {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `skipOctave` must burn exactly what building the octave draws, or every later octave of
+    /// the nether's climate noises comes out different.
+    #[test]
+    fn a_skipped_legacy_octave_burns_an_octaves_draws() {
+        let (mut full, mut gap) = (WorldRandom::new(5, true), WorldRandom::new(5, true));
+        PerlinNoise::create_legacy(&mut full, -7, vec![1.0; 8]);
+        PerlinNoise::create_legacy(&mut gap, -7, vec![1.0, 1.0]);
+        assert_eq!(full.next_long(), gap.next_long());
+    }
 
     /// Captured 2026-08-22 from a standalone Java transcription of the confirmed-correct
     /// algorithm chain run on real OpenJDK 25 — see the session's scratchpad
