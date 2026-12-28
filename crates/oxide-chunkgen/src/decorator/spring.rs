@@ -7,9 +7,7 @@
 //! Vanilla also schedules a fluid tick at the new block so the spring starts flowing; it goes to
 //! the region's scheduled fluid ticks.
 //!
-//! PARITY-CHECK: the block written is the liquid block at `level` 0, or 8 when the configured
-//! fluid is falling (`FlowingFluid.createLegacyBlock`). The reference implementation has no
-//! equivalent to diff; confirm the water and lava springs against a real 26.2 world.
+//! The block written is the liquid block at `level` 0, falling or not: it is a source.
 
 use crate::decorator::context::fact_in;
 use anyhow::{bail, Result};
@@ -42,17 +40,9 @@ impl SpringFeature {
             "minecraft:lava" => "lava",
             _ => return Ok(None),
         };
-        let falling = config
-            .state
-            .properties
-            .get("falling")
-            .is_some_and(|v| v == "true");
-        // `FlowingFluid.createLegacyBlock`: the liquid block's `level` is 0 for a still source,
-        // plus 8 when the fluid is falling.
-        let mut state = BlockState::new(ResourceLocation::minecraft(block));
-        state
-            .properties
-            .insert("level".into(), if falling { "8" } else { "0" }.into());
+        // `FlowingFluid.getLegacyLevel`: a source is level 0 whether or not it is falling, and
+        // both fluids here are sources. Level 8 is flowing fluid, which would dry up.
+        let state = BlockState::new(ResourceLocation::minecraft(block)).with_property("level", "0");
         let state = facts.complete(&state);
         if !facts.knows(&state) {
             bail!("spring block state {state} is not in the exported block facts");
