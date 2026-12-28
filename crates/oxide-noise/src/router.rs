@@ -11,7 +11,7 @@ use oxide_datapack::{
 };
 
 use crate::blended_noise::BlendedNoise;
-use crate::cache::{ChunkCaches, CornerColumns};
+use crate::cache::{ChunkCaches, CornerBlend, CornerColumns};
 use crate::compiled::{CacheSlotCounts, Compiler, Program, RunCtx};
 use crate::density::FunctionContext;
 use crate::normal_noise::NormalNoise;
@@ -127,6 +127,9 @@ pub struct NoiseRouterEvaluator {
 /// built at the same address.
 static NEXT_ROUTER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// See [`CornerBlend`]; chosen by sweeping 0 to 0.1 over three places in the overworld.
+const BLEND_MARGIN: f64 = 0.03;
+
 impl NoiseRouterEvaluator {
     /// An identity no other evaluator in this process has had or will have. A cache that
     /// outlives one chunk (for example, per thread, across chunks) keys on this so it can never
@@ -223,6 +226,23 @@ impl NoiseRouterEvaluator {
                 settings.noise.size_vertical,
             )),
         }
+    }
+
+    /// Turns corner blending for the terrain grid on or off; see [`CornerBlend`]. Off is
+    /// vanilla's terrain, and the default. Forgets the columns shared so far.
+    pub fn set_corner_blending(&mut self, on: bool) {
+        let slot = self.programs[RouterSlot::FinalDensity.index()].first_interpolated();
+        let mut columns = CornerColumns::new(
+            self.noise.min_y,
+            self.noise.height,
+            self.noise.size_horizontal,
+            self.noise.size_vertical,
+        );
+        columns.blend = slot.filter(|_| on).map(|slot| CornerBlend {
+            slot,
+            margin: BLEND_MARGIN,
+        });
+        self.corner_columns = Arc::new(columns);
     }
 
     /// The `RandomState` positional factory every seeded-per-position consumer must share.
@@ -369,6 +389,29 @@ impl NoiseRouterEvaluator {
         cell_z: i32,
     ) -> Option<(f64, f64)> {
         self.programs[slot.index()].cell_bounds(caches, cell_x, cell_y, cell_z)
+    }
+
+    /// Blocks along the side of the area [`Self::column_caches`] covers.
+    pub fn column_caches_width(&self) -> i32 {
+        ((self.noise.size_horizontal * 4).max(1) * 2).min(16)
+    }
+
+    /// Caches for sampling the columns of one small square, whose low corner is `(x, z)` rounded
+    /// down to [`Self::column_caches_width`]. Much cheaper to fill than a chunk's, and the values
+    /// are the same.
+    pub fn column_caches(&self, x: i32, z: i32) -> ChunkCaches {
+        let width = self.column_caches_width();
+        ChunkCaches::new(
+            0,
+            0,
+            self.noise.min_y,
+            self.noise.height,
+            self.noise.size_horizontal,
+            self.noise.size_vertical,
+            self.cache_slots,
+        )
+        .narrowed(x.div_euclid(width) * width, z.div_euclid(width) * width)
+        .with_shared_columns(&self.corner_columns)
     }
 
     /// A `ChunkCaches` sized for this router's settings, for the chunk at `(chunk_x, chunk_z)`.
@@ -729,6 +772,42 @@ mod tests {
                     .sample_in_chunk(&caches, RouterSlot::FinalDensity, x, y, z)
                     .to_bits()
             );
+        }
+    }
+
+    /// Blending gives neighbouring chunks the same shared edge whichever comes first, leaves the
+    /// even columns alone, and never moves a corner across zero.
+    #[test]
+    fn blended_corners_agree_between_neighbours_and_keep_their_sign() {
+        let settings = interpolated_settings();
+        let (df, noises) = (Registry::default(), Registry::default());
+        let exact = NoiseRouterEvaluator::new(7, &settings, &df, &noises);
+        let build = |router: &NoiseRouterEvaluator, x: i32, z: i32| {
+            let caches = router.chunk_caches(x, z);
+            router.sample_in_chunk(&caches, RouterSlot::FinalDensity, x * 16, 0, z * 16);
+            let slot = router.programs[RouterSlot::FinalDensity.index()]
+                .first_interpolated()
+                .unwrap();
+            caches.corner_grid(slot).unwrap()
+        };
+        let grids = |order: [(i32, i32); 2]| {
+            let mut router = NoiseRouterEvaluator::new(7, &settings, &df, &noises);
+            router.set_corner_blending(true);
+            let mut both = order.map(|(x, z)| (x, build(&router, x, z)));
+            both.sort_by_key(|(x, _)| *x);
+            both.map(|(_, grid)| grid)
+        };
+        let [a, b] = grids([(0, 0), (1, 0)]);
+        assert_eq!([a.clone(), b.clone()], grids([(1, 0), (0, 0)]));
+        let truth = build(&exact, 0, 0);
+        for (i, (blended, exact)) in a.iter().zip(&truth).enumerate() {
+            let (x, z) = (i % 5, i / 5 % 5);
+            if x % 2 == 0 && z % 2 == 0 {
+                assert_eq!(blended.to_bits(), exact.to_bits());
+            }
+            if x == 4 {
+                assert_eq!(blended.to_bits(), b[i - 4].to_bits());
+            }
         }
     }
 

@@ -35,7 +35,7 @@ use oxide_noise::NoiseRouterEvaluator;
 static NEXT_GENERATOR_ID: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    /// The last chunk this thread asked `base_height` about, and its caches.
+    /// The last square of columns this thread asked `base_height` about, and its caches.
     static BASE_HEIGHT_CACHES: RefCell<Option<(u64, ChunkPos, oxide_noise::ChunkCaches)>> =
         const { RefCell::new(None) };
     /// Separate slot for `biome_at`. It shares `base_height`'s shape but not its access
@@ -351,6 +351,12 @@ impl OxideGenerator {
     ///
     /// Concurrent calls on one handle stay safe: the generator itself is read-only, and the
     /// palettes are behind an `RwLock` taken only to intern a state not seen before.
+    /// Blends terrain noise away from surfaces instead of computing all of it: faster, and no
+    /// longer exactly vanilla's terrain. See `NoiseRouterEvaluator::set_corner_blending`.
+    pub fn set_fast_terrain(&mut self, on: bool) {
+        self.router.set_corner_blending(on);
+    }
+
     /// Turns native decoration on or off, returning whether it is now on. Turning it on fails
     /// when the datapack could not support it (no block facts, no tags, an unknown biome): a
     /// caller that has switched the server's own decoration off must not get bare terrain.
@@ -578,25 +584,21 @@ impl OxideGenerator {
     /// `ChunkGenerator.getBaseHeight` override answers with. Without it CraftBukkit falls back
     /// to the *vanilla* noise generator, so structures get placed at vanilla's heights on top
     /// of this generator's terrain.
-    /// Answers one column, reusing the chunk's density caches across the whole chunk.
-    ///
-    /// Bukkit asks this per column during structure placement -- 256 calls for one chunk -- and
-    /// each `ChunkCaches` costs a full corner-grid evaluation, so building one per call made a
-    /// chunk's worth of queries cost ~26x generating the chunk outright. The memo holds the last
-    /// chunk asked about, per thread: Folia's region threads each walk their own region, so one
-    /// slot per thread turns 256 builds into 1 without any sharing between threads. `ChunkCaches`
-    /// is `!Sync` (its grids are `RefCell`s), which is also why this cannot be a field.
+    /// Reuses the caches of the last small square of columns this thread asked about: callers
+    /// ask in runs of nearby columns, and Folia's threads each walk their own region. The caches
+    /// are `!Sync`, which is also why this cannot be a field.
     pub fn base_height(&self, x: i32, z: i32, ty: HeightmapType) -> i32 {
-        let chunk = ChunkPos::new(x.div_euclid(16), z.div_euclid(16));
+        let width = self.router.column_caches_width();
+        let square = ChunkPos::new(x.div_euclid(width), z.div_euclid(width));
         BASE_HEIGHT_CACHES.with(|slot| {
             let mut slot = slot.borrow_mut();
             // Keyed by generator too: two worlds open at once have different routers, and a
             // cache built from one would silently answer with the other's terrain.
             let reusable = slot
                 .as_ref()
-                .is_some_and(|(id, pos, _)| *id == self.id && *pos == chunk);
+                .is_some_and(|(id, pos, _)| *id == self.id && *pos == square);
             if !reusable {
-                *slot = Some((self.id, chunk, self.router.chunk_caches(chunk.x, chunk.z)));
+                *slot = Some((self.id, square, self.router.column_caches(x, z)));
             }
             let (_, _, caches) = slot.as_ref().expect("just populated");
             oxide_chunkgen::base_height_in(x, z, &self.settings, &self.router, caches, ty)
