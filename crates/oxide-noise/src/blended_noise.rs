@@ -40,9 +40,9 @@ impl BlendedNoise {
     /// are drawn from it in order (min, max, main), so the order here is part of the seeding.
     pub fn new(random: &mut WorldRandom) -> Self {
         Self {
-            min_limit: PerlinNoise::create_legacy_for_blended_noise(random, -15, vec![1.0; 16]),
-            max_limit: PerlinNoise::create_legacy_for_blended_noise(random, -15, vec![1.0; 16]),
-            main: PerlinNoise::create_legacy_for_blended_noise(random, -7, vec![1.0; 8]),
+            min_limit: PerlinNoise::create_legacy(random, -15, vec![1.0; 16]),
+            max_limit: PerlinNoise::create_legacy(random, -15, vec![1.0; 16]),
+            main: PerlinNoise::create_legacy(random, -7, vec![1.0; 8]),
         }
     }
 

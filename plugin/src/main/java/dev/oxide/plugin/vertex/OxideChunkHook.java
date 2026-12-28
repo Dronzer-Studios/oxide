@@ -11,6 +11,7 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -43,6 +44,8 @@ final class OxideChunkHook implements ChunkGenerationHook {
     private final Map<OxideNative.Handle, String[]> blockNames = new ConcurrentHashMap<>();
     private final Map<OxideNative.Handle, String[]> biomeNames = new ConcurrentHashMap<>();
     private final AtomicLong failures = new AtomicLong();
+    /** Dimensions that would not open. Trying again would parse the datapack for every chunk. */
+    private final Set<String> refused = ConcurrentHashMap.newKeySet();
     /** Cleared the first time the engine turns out to predate {@code ChunkTarget.setSections}. */
     private volatile boolean engineTakesSections = true;
 
@@ -82,10 +85,15 @@ final class OxideChunkHook implements ChunkGenerationHook {
 
     @Override
     public HookResult generate(ChunkRequest request, ChunkTarget target) {
+        String key = request.dimensionId() + "@" + request.seed();
+        if (refused.contains(key)) {
+            return HookResult.fallback(HookResult.FallbackReason.MODULE_ERROR);
+        }
         OxideNative.Handle handle;
         try {
             handle = handleFor(request);
         } catch (RuntimeException e) {
+            refused.add(key);
             report("could not open the oxide generator for " + request.dimensionId()
                     + " seed " + request.seed(), e);
             return HookResult.fallback(HookResult.FallbackReason.MODULE_ERROR);
@@ -97,6 +105,7 @@ final class OxideChunkHook implements ChunkGenerationHook {
             report("dimension shape mismatch for " + request.dimensionId()
                     + ": generator is " + handle.height() + " blocks from y=" + handle.minY()
                     + ", the level is " + target.height() + " from y=" + target.minY(), null);
+            refused.add(key);
             return HookResult.fallback(HookResult.FallbackReason.MODULE_ERROR);
         }
 

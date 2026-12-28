@@ -60,6 +60,29 @@ pub fn generate_chunk(
     biome_temperatures: &BiomeTemperatures,
     carvers: Option<&CarverSetup<'_>>,
 ) -> ChunkData {
+    let height = settings.noise.height;
+    generate_chunk_in_level(
+        pos,
+        settings,
+        router,
+        biomes,
+        biome_temperatures,
+        carvers,
+        height,
+    )
+}
+
+/// [`generate_chunk`] for a level `level_height` blocks tall, which may be more than the
+/// generator fills.
+pub fn generate_chunk_in_level(
+    pos: ChunkPos,
+    settings: &NoiseGeneratorSettings,
+    router: &NoiseRouterEvaluator,
+    biomes: Option<&BiomeSearchTree>,
+    biome_temperatures: &BiomeTemperatures,
+    carvers: Option<&CarverSetup<'_>>,
+    level_height: i32,
+) -> ChunkData {
     let caches = router.chunk_caches(pos.x, pos.z);
     // One aquifer for the whole chunk, shared by the fill and the carvers -- vanilla's carvers
     // consult the same aquifer the fill used, which is what makes a cave that breaks into a
@@ -87,6 +110,7 @@ pub fn generate_chunk(
         chunk.heightmaps = crate::fill::compute_heightmaps(&chunk, settings);
         chunk.status = ChunkStatus::Carvers;
     }
+    fill::extend_to_height(&mut chunk, level_height, settings, router, biomes);
     chunk
 }
 

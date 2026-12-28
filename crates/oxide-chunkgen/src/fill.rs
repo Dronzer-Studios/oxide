@@ -233,7 +233,7 @@ pub fn fill_chunk_culling(
             // the result is predictable here and skipping the call cannot change what any
             // later call returns.
             let air_if_not_solid = match aquifer.as_deref() {
-                None => y > settings.sea_level,
+                None => y >= settings.sea_level,
                 Some(aq) => aq.air_above_skip(y),
             };
             let row_in_cells = cell_y >= 0 && (cell_y as usize) < cells_y;
@@ -464,12 +464,12 @@ fn classify(
             Some(crate::aquifer::FluidKind::Sea) => Some(SEA),
             Some(crate::aquifer::FluidKind::Lava) => Some(LAVA),
         },
-        // Aquifers disabled by the settings: solid below the surface, the dimension's fluid up
-        // to sea level, air above.
+        // Aquifers disabled by the settings: the dimension's fluid below sea level, air from it
+        // up (`FluidStatus.at` is `y < fluidLevel`).
         None => {
             if density > 0.0 {
                 Some(DEFAULT)
-            } else if y <= sea_level {
+            } else if y < sea_level {
                 Some(SEA)
             } else {
                 None
@@ -518,7 +518,7 @@ pub fn base_height_in(
     let top_y = min_y + height;
 
     let is_solid = |density: f64| density > 0.0;
-    let is_fluid = |y: i32| y <= settings.sea_level;
+    let is_fluid = |y: i32| y < settings.sea_level;
 
     let stops = |y: i32, density: f64| -> bool {
         match heightmap_type {
@@ -551,6 +551,44 @@ pub fn base_height_in(
     min_y
 }
 
+/// Adds sections above the generated terrain until `chunk` is `height` blocks tall, for a level
+/// taller than its generator (the nether: 256 over 128). They hold air and the biomes vanilla
+/// gives them, and the heightmaps are redone at the new height.
+pub(crate) fn extend_to_height(
+    chunk: &mut ChunkData,
+    height: i32,
+    settings: &NoiseGeneratorSettings,
+    router: &NoiseRouterEvaluator,
+    biomes: Option<&oxide_biome::BiomeSearchTree>,
+) {
+    if height <= chunk.height {
+        return;
+    }
+    let air = BlockState::new(ResourceLocation::minecraft("air"));
+    let caches = router.chunk_caches(chunk.pos.x, chunk.pos.z);
+    for i in chunk.sections.len() as i32..height / 16 {
+        let section_y = chunk.min_y / 16 + i;
+        let mut section = ChunkSection::new(
+            section_y as i8,
+            air.clone(),
+            ResourceLocation::minecraft("plains"),
+        );
+        if let Some(tree) = biomes {
+            fill_biomes(
+                &mut section,
+                chunk.pos,
+                section_y * 16,
+                router,
+                &caches,
+                tree,
+            );
+        }
+        chunk.sections.push(section);
+    }
+    chunk.height = height;
+    chunk.heightmaps = compute_heightmaps(chunk, settings);
+}
+
 /// Heightmaps vanilla calculates immediately after noise fill: `OCEAN_FLOOR_WG` and
 /// `WORLD_SURFACE_WG`.
 pub(crate) fn compute_heightmaps(
@@ -578,7 +616,9 @@ pub(crate) fn compute_heightmaps(
                 .palette()
                 .iter()
                 .map(|state| {
-                    if state.name.namespace() == "minecraft" && state.name.path() == "air" {
+                    if state.name.namespace() == "minecraft"
+                        && matches!(state.name.path(), "air" | "cave_air")
+                    {
                         AIR
                     } else if state == default_fluid {
                         FLUID
@@ -704,6 +744,23 @@ mod tests {
     }
 
     #[test]
+    fn a_taller_level_gets_air_above_the_terrain() {
+        let settings = settings(DensityFunction::Constant(1.0));
+        let router =
+            NoiseRouterEvaluator::new(1, &settings, &Registry::default(), &Registry::default());
+        let mut chunk = fill_chunk(ChunkPos::new(0, 0), &settings, &router, None);
+        let (sections, top) = (chunk.sections.len(), chunk.height);
+        extend_to_height(&mut chunk, top + 64, &settings, &router, None);
+        assert_eq!(chunk.sections.len(), sections + 4);
+        let air = BlockState::new(ResourceLocation::minecraft("air"));
+        assert_eq!(*chunk.sections[sections].block_states.get(0), air);
+        assert_eq!(
+            chunk.heightmaps[&HeightmapType::WorldSurface].get(3, 9),
+            top
+        );
+    }
+
+    #[test]
     fn base_height_agrees_with_the_filled_chunk_heightmap() {
         let df = DensityFunction::Object(Box::new(
             oxide_datapack::DensityFunctionObject::YClampedGradient {
@@ -745,7 +802,8 @@ mod tests {
         );
         assert_eq!(
             base_height(0, 0, &settings, &router, HeightmapType::WorldSurface),
-            settings.sea_level + 1
+            // Fluid fills strictly below sea level, so its top block is one under it.
+            settings.sea_level
         );
     }
 

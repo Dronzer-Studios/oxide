@@ -30,6 +30,7 @@ use super::context::{
 };
 use super::feature::{place_top, Compiler, Placed};
 use super::ground::BiomeClimate;
+use super::provider::WorldBounds;
 use super::survival::SurvivalRules;
 use crate::decorate::Decorator;
 use crate::decoration_seed::{set_decoration_seed, set_feature_seed};
@@ -168,6 +169,7 @@ impl BiomeDecorator {
             facts: datapack.block_facts.clone(),
             seed: world_seed,
             sea_level,
+            generated: None,
             behaviours: Box::new(SurvivalRules::new(&datapack.block_tags)),
             placed: compiler.into_placed(),
             biome_climate: datapack
@@ -189,6 +191,12 @@ impl BiomeDecorator {
             biome_steps,
             unsupported: Mutex::new(UnsupportedTally::default()),
         })
+    }
+
+    /// Tells the decorator the generator fills only `height` blocks from `min_y`.
+    pub fn with_generated_range(mut self, min_y: i32, height: i32) -> Self {
+        self.env.generated = Some(WorldBounds { min_y, height });
+        self
     }
 
     /// Replaces the answers to per-block questions (see [`BlockBehaviours`]).

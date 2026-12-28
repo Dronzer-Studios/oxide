@@ -73,6 +73,7 @@ fn env(behaviours: Box<dyn BlockBehaviours>) -> Environment {
         facts: facts(),
         seed: 0,
         sea_level: 63,
+        generated: None,
         behaviours,
         placed: HashMap::new(),
         biome_climate: HashMap::new(),
