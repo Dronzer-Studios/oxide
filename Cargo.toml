@@ -18,6 +18,7 @@ oxide-biome = { path = "crates/oxide-biome" }
 oxide-chunkgen = { path = "crates/oxide-chunkgen" }
 oxide-structures = { path = "crates/oxide-structures" }
 oxide-anvil = { path = "crates/oxide-anvil" }
+oxide-light = { path = "crates/oxide-light" }
 
 anyhow = "1"
 thiserror = "2"

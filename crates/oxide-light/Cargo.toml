@@ -1,0 +1,15 @@
+[package]
+name = "oxide-light"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ahash.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+oxide-anvil.workspace = true
+oxide-core.workspace = true
+fastnbt.workspace = true
+serde.workspace = true
