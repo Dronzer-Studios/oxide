@@ -884,6 +884,7 @@ dependencies = [
  "oxide-chunkgen",
  "oxide-core",
  "oxide-datapack",
+ "oxide-light",
  "oxide-noise",
  "pacside",
  "rayon",
@@ -911,6 +912,18 @@ dependencies = [
  "serde_json",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "oxide-light"
+version = "0.1.0"
+dependencies = [
+ "ahash",
+ "anyhow",
+ "fastnbt",
+ "oxide-anvil",
+ "oxide-core",
+ "serde",
 ]
 
 [[package]]

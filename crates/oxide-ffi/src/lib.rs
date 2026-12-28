@@ -14,6 +14,7 @@
 
 mod handle;
 mod huge_pages;
+mod light_ffi;
 #[cfg(feature = "live-stats")]
 mod live_stats;
 pub mod pack;
@@ -107,6 +108,29 @@ pub unsafe extern "C" fn oxide_close(handle: *mut OxideGenerator) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         drop(Box::from_raw(handle));
     }));
+}
+
+/// Turns fast terrain on or off: about 13% less terrain time, for 0.2% of blocks differing from
+/// vanilla. Off is the default. Returns 0, or -1 on error (check `oxide_last_error`).
+///
+/// # Safety
+/// `handle` must be a live pointer from `oxide_open` that no other thread is using. Call before
+/// generating chunks: chunks generated on either side of a switch do not match each other.
+#[no_mangle]
+pub unsafe extern "C" fn oxide_set_fast_terrain(handle: *mut OxideGenerator, enabled: i32) -> i32 {
+    if handle.is_null() {
+        set_last_error("oxide_set_fast_terrain: handle must not be null");
+        return -1;
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
+        (*handle).set_fast_terrain(enabled != 0)
+    })) {
+        Ok(()) => 0,
+        Err(_) => {
+            set_last_error("oxide_set_fast_terrain panicked");
+            -1
+        }
+    }
 }
 
 /// Turns native decoration (features: ores, plants, trees as they are ported) on or off.
