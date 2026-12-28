@@ -1,3 +1,6 @@
+//! **A benchmark, not for real worlds**: its chunks never get structures. Pregenerate with the
+//! server and Oxide's module instead; that costs little speed and leaves nothing out.
+//!
 //! oxide-pregen: generates a square of chunks with Oxide and writes them straight into a world's
 //! region files, with the server stopped. No server pipeline, so it runs at Oxide's own speed.
 //!
@@ -36,7 +39,7 @@ const BAND_ROWS: i32 = 4;
 #[command(
     name = "oxide-pregen",
     version,
-    about = "Pregenerate a world offline with Oxide (no structures; see the crate docs)"
+    about = "Benchmark Oxide offline. NOT for real worlds: chunks never get structures"
 )]
 struct Cli {
     /// World directory (holds session.lock and dimensions/).

@@ -47,7 +47,7 @@ crates/oxide-structures  Structure placement math and concentric rings stronghol
 crates/oxide-ffi         Panama FFI C-ABI bridge, native memory arenas, arch-specific binaries
 crates/oxide-anvil       Anvil .mca region file reader/writer with .mca.oxide sidecars
 crates/oxide-harness     Bit-exact differential verifier with Merkle tree coordinate pinpointing
-crates/oxide-pregen      Standalone multi-threaded offline region file generator
+crates/oxide-pregen      Offline generation benchmark (writes region files; no structures, not for real worlds)
 plugin/                  Unified Java JAR supporting Bukkit ChunkGenerator & Vertex Engine SPI
 website/                 Interactive benchmarks and technical documentation (oxide.tharax.me)
 ```
