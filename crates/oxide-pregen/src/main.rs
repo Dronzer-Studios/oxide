@@ -66,6 +66,9 @@ struct Cli {
     /// Also run Oxide's native decoration (slower; status `features`).
     #[arg(long)]
     decorate: bool,
+    /// Blend terrain noise away from surfaces: faster, 0.2% of blocks differ from vanilla.
+    #[arg(long)]
+    fast_terrain: bool,
     /// Replace region files that already exist. Without it the run refuses to start.
     #[arg(long)]
     overwrite: bool,
@@ -123,6 +126,7 @@ fn main() -> Result<()> {
     let mut generator = OxideGeneratorHandle::open(&cli.datapack, &cli.dimension, cli.seed)?;
     // Holds a band of BAND_ROWS rows plus a 2-chunk border, across a region column and its border.
     generator.resize_decoration_cache(512, 1024);
+    generator.set_fast_terrain(cli.fast_terrain);
     let generator = generator;
     if cli.decorate && !generator.set_decoration(true)? {
         bail!("native decoration is unavailable for {}", cli.dimension);

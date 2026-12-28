@@ -293,6 +293,18 @@ fn is_cell_batchable(ops: &[Op]) -> bool {
 }
 
 impl Program {
+    /// The slot of the first `interpolated` node this program reads.
+    pub(crate) fn first_interpolated(&self) -> Option<usize> {
+        self.ops.iter().find_map(|op| match op {
+            Op::Cache {
+                kind: CacheKind::Interpolated,
+                slot,
+                ..
+            } => Some(*slot as usize),
+            _ => None,
+        })
+    }
+
     /// Number of instructions, i.e. how many `f64` registers [`Program::run`] needs. Exposed so
     /// the register budget can be checked against what real datapacks actually compile to.
     pub(crate) fn len(&self) -> usize {
