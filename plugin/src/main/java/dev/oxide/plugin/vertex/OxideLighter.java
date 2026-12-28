@@ -2,6 +2,7 @@ package dev.oxide.plugin.vertex;
 
 import dev.oxide.plugin.ffi.OxideNative;
 import dev.oxide.plugin.generator.GeneratorService;
+import dev.oxide.plugin.watch.Activity;
 import dev.vertex.engine.api.ChunkLighter;
 
 import java.lang.foreign.MemorySegment;
@@ -25,6 +26,11 @@ final class OxideLighter implements ChunkLighter {
     @Override
     public boolean light(int kind, int sections, int air, MemorySegment blocks, MemorySegment states, long statesLength,
                          MemorySegment words, long wordsLength, MemorySegment light, MemorySegment nibbles) {
-        return lights.light(kind, sections, air, blocks, states, statesLength, words, wordsLength, light, nibbles);
+        long began = System.nanoTime();
+        boolean done = lights.light(kind, sections, air, blocks, states, statesLength, words, wordsLength, light, nibbles);
+        // The light engine does not say which chunk this is.
+        Activity.call(!done ? Activity.Call.LIGHT_DECLINED : kind == KIND_SKY ? Activity.Call.LIGHT_SKY : Activity.Call.LIGHT_BLOCK,
+                began, "", 0, 0);
+        return done;
     }
 }

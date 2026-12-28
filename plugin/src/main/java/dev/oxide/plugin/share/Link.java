@@ -63,6 +63,9 @@ final class Link implements Closeable {
     Link(Socket socket, byte[] key, boolean server, int compression) throws IOException {
         this.socket = socket;
         socket.setTcpNoDelay(true);
+        // What waits in here is out of sight of the queues that are steered by; keep it short,
+        // but no shorter than a far helper needs to fill its line.
+        socket.setSendBufferSize(1 << 19);
         socket.setSoTimeout(PATIENT_MILLIS);
         this.in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 1 << 16));
         this.out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream(), 1 << 16));
@@ -180,6 +183,10 @@ final class Link implements Closeable {
     /** Expect a message every few seconds from here on. */
     void working() throws IOException {
         socket.setSoTimeout(WORKING_MILLIS);
+    }
+
+    boolean isOpen() {
+        return !socket.isClosed();
     }
 
     long bytesReceived() {
