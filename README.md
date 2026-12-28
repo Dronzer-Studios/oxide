@@ -92,6 +92,20 @@ When running on Vertex Engine, Oxide automatically bypasses Bukkit wrapper layer
 
 ---
 
+## Lending CPU from other machines
+
+On a Vertex Engine server, other machines can generate chunks for it.
+
+1. In `vertex/oxide/oxide.properties` set `share-port=<a free TCP port>` and restart. The server
+   writes a key to `vertex/oxide/share.key`.
+2. Copy that key and the server's own `Oxide.jar` to the other machine (Linux, Java 25).
+3. Run `java -jar Oxide.jar <server address>:<port> --key-file share.key`. `--threads N` limits
+   how much of the machine it uses.
+
+The helper fetches the datapack and settings itself, and can be stopped at any time: chunks it had
+not finished are generated on the server. The connection is encrypted, and whoever holds the key
+can send chunks to the server, so give it only to machines you trust.
+
 ## Verification & Parity Harness
 
 To verify deterministic generation against vanilla reference data:

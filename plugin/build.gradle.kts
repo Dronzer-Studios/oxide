@@ -68,6 +68,13 @@ val nativeLibraryFile: File = providers.gradleProperty("nativeLibraryFile")
     .map { file(it) }
     .getOrElse(rootDir.resolve("../target/release/liboxide_ffi.so"))
 
+// `java -jar` runs a helper; see ShareHelper.
+tasks.jar {
+    manifest {
+        attributes("Main-Class" to "dev.oxide.plugin.share.ShareHelper", "Enable-Native-Access" to "ALL-UNNAMED")
+    }
+}
+
 tasks.processResources {
     val props = mapOf(
         "version" to project.version.toString(),
