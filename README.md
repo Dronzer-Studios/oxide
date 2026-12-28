@@ -100,7 +100,7 @@ On a Vertex Engine server, other machines can generate chunks for it.
    writes a key to `vertex/oxide/share.key`.
 2. Copy that key and the server's own `Oxide.jar` to the other machine (Linux, Java 25).
 3. Run `java -jar Oxide.jar <server address>:<port> --key-file share.key`. `--threads N` limits
-   how much of the machine it uses.
+   how much of the machine it uses, and `--links N` sets how many connections it opens (4).
 
 The helper fetches the datapack and settings itself, and can be stopped at any time: chunks it had
 not finished are generated on the server. The connection is encrypted, and whoever holds the key

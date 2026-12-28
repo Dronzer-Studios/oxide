@@ -38,11 +38,13 @@ final class Protocol {
     static final int REQUEST = 6;
     /** Helper: dimension index, whether they are biomes, first index, names. */
     static final int NAMES = 7;
-    /** Helper: request id, chunk. */
+    /** Helper: request id, microseconds the request and then the chunk stood in a queue there, chunk. */
     static final int CHUNK = 8;
     /** Helper: request id, reason. */
     static final int FAILED = 9;
     static final int PING = 10;
+    /** Peer, instead of a hello: only wants to watch. Server: an update for the console, as JSON. */
+    static final int WATCH = 12;
     /** Server: why the helper may not join. */
     static final int REFUSED = 11;
 
@@ -78,16 +80,19 @@ final class Protocol {
         return count;
     }
 
+    /** Where in a {@link #CHUNK} the time in queues goes, which is only known as it is sent. */
+    static final int WAIT_AT = 4;
+
     /** Everything but the names, which go ahead in {@link #NAMES} as they first turn up. */
     static byte[] encode(int id, GeneratedChunk chunk) {
         byte[] extras = chunk.extras().getBytes(StandardCharsets.UTF_8);
-        int size = 16 + extras.length + chunk.biomes().length * 2;
+        int size = 20 + extras.length + chunk.biomes().length * 2;
         for (int s = 0; s < chunk.palettes().length; s++) {
             size += 2 + (chunk.raw()[s] != null ? chunk.raw()[s].length * 2
                     : chunk.palettes()[s].length * 2 + chunk.packed()[s].length * 8);
         }
         ByteBuffer out = ByteBuffer.allocate(size);
-        out.putInt(id).putInt(chunk.palettes().length);
+        out.putInt(id).putInt(0).putInt(chunk.palettes().length);
         for (int s = 0; s < chunk.palettes().length; s++) {
             if (chunk.raw()[s] != null) {
                 out.putShort((short) RAW);
@@ -107,6 +112,7 @@ final class Protocol {
 
     /** Reads what follows the id. Every index is checked against the names, so a bad chunk throws here. */
     static GeneratedChunk decode(ByteBuffer in, String[] blockNames, String[] biomeNames) {
+        in.getInt(); // Time in queues.
         int sections = checked(in, in.getInt(), 2);
         short[][] palettes = new short[sections][];
         long[][] packed = new long[sections][];

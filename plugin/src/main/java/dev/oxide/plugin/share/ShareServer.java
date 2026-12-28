@@ -2,6 +2,7 @@ package dev.oxide.plugin.share;
 
 import dev.oxide.plugin.generator.GeneratedChunk;
 import dev.oxide.plugin.generator.GeneratorService;
+import dev.oxide.plugin.watch.Activity;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -9,6 +10,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -49,10 +51,22 @@ public final class ShareServer {
     private static final int MAX_TILES = 1 << 16;
     private static final int MAX_WINDOW = 1024;
     private static final int MAX_JOINING = 8;
+    private static final int MAX_WATCHERS = 8;
+    private static final int UPDATE_MILLIS = 500;
+    private static final int MAX_CALL_BACKLOG = 1 << 16;
     private static final long LATE_NANOS = TimeUnit.SECONDS.toNanos(4);
-    /** The delay a helper's share of the work is steered between: enough queued, not too much. */
-    private static final double SHORT_SECONDS = 0.8;
-    private static final double LONG_SECONDS = 1.6;
+    /**
+     * How long work may stand in a helper's queues, in seconds. What stands there holds up the
+     * chunks next to it here, so there is only enough that the helper never runs dry.
+     */
+    private static final double SHORT_WAIT = 0.02;
+    private static final double LONG_WAIT = 0.06;
+    /**
+     * The same as shares of the way there and back. A far helper's work comes in clumps as long
+     * as that way, and one that waited for less would stand idle between them.
+     */
+    private static final double SHORT_SHARE = 0.25;
+    private static final double LONG_SHARE = 0.75;
     /** Every one of a helper's first chunks is checked, then one in this many. */
     private static final int CHECK_FIRST = 8;
     private static final int CHECK_ONE_IN = 200;
@@ -69,6 +83,9 @@ public final class ShareServer {
     private final Map<Tile, Helper> tiles = new ConcurrentHashMap<>();
     private final Semaphore joining = new Semaphore(MAX_JOINING);
     private final ExecutorService workers;
+    private final List<Link> watchers = new CopyOnWriteArrayList<>();
+    private final Map<Link, String> waitingCalls = new ConcurrentHashMap<>();
+    private volatile int running;
     private volatile byte[] datapack;
     private volatile String datapackHash;
 
@@ -81,8 +98,13 @@ public final class ShareServer {
         final String dimension;
         final long since = System.nanoTime();
 
-        Pending(String dimension, Supplier<GeneratedChunk> local) {
+        final int x;
+        final int z;
+
+        Pending(String dimension, int x, int z, Supplier<GeneratedChunk> local) {
             this.dimension = dimension;
+            this.x = x;
+            this.z = z;
             this.local = local;
         }
     }
@@ -100,7 +122,7 @@ public final class ShareServer {
             ShareServer server = new ShareServer(service, logger, readKey(service.dataDirectory().resolve("share.key")));
             daemon("oxide-share-accept").newThread(() -> server.accept(socket)).start();
             daemon("oxide-share-watch").newThread(server::watch).start();
-            logger.log(System.Logger.Level.INFO, "helpers can join on port " + port);
+            server.note(System.Logger.Level.INFO, "helpers can join on port " + port);
             return server;
         } catch (IOException | RuntimeException e) {
             logger.log(System.Logger.Level.ERROR, "could not listen for helpers on port " + port
@@ -126,6 +148,11 @@ public final class ShareServer {
             thread.setDaemon(true);
             return thread;
         };
+    }
+
+    private void note(System.Logger.Level level, String text) {
+        logger.log(level, text);
+        Activity.event(level.getName(), text);
     }
 
     static byte[] readKey(Path file) throws IOException {
@@ -165,6 +192,7 @@ public final class ShareServer {
      */
     public CompletableFuture<GeneratedChunk> offer(String dimension, long seed, int x, int z, int running,
                                                    Supplier<GeneratedChunk> local) {
+        this.running = running;
         Tile tile = new Tile(dimension, seed, x >> TILE_SHIFT, z >> TILE_SHIFT);
         Helper helper = tiles.get(tile);
         if (helper == null || !helper.open) {
@@ -187,10 +215,10 @@ public final class ShareServer {
                 tiles.clear();
             }
             tiles.put(tile, helper);
-        } else if (helper.pending.size() >= helper.window * 2) {
+        } else if (helper.pending.size() >= helper.window + helper.threads) {
             return null;
         }
-        Pending pending = new Pending(dimension, local);
+        Pending pending = new Pending(dimension, x, z, local);
         return helper.request(pending, seed, x, z) ? pending.future : null;
     }
 
@@ -220,6 +248,13 @@ public final class ShareServer {
             CompletableFuture.delayedExecutor(10, TimeUnit.SECONDS).execute(new Doorkeeper(peer));
             Link link = new Link(peer, key, true, 6);
             Link.Message hello = link.receive();
+            if (hello.type() == Protocol.WATCH) {
+                Doorkeeper.LET_IN.add(peer);
+                joining.release();
+                waiting = false;
+                show(link);
+                return;
+            }
             if (hello.type() != Protocol.HELLO) {
                 throw new IOException("expected a hello");
             }
@@ -231,7 +266,7 @@ public final class ShareServer {
             joining.release();
             waiting = false;
             String no = !theirs.equals(build) ? "it runs a different Oxide jar; copy this server's"
-                    : banned.contains(name) ? "it returned a wrong chunk earlier" : null;
+                    : banned.contains(machine(name)) ? "it returned a wrong chunk earlier" : null;
             if (no != null) {
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
                 Protocol.putString(out, no);
@@ -242,7 +277,7 @@ public final class ShareServer {
             helper.serve();
         } catch (IOException | RuntimeException e) {
             if (helper == null) {
-                logger.log(System.Logger.Level.WARNING, "a helper could not join from " + peer.getRemoteSocketAddress()
+                note(System.Logger.Level.WARNING, "a helper could not join from " + peer.getRemoteSocketAddress()
                         + ": " + e.getMessage());
             } else {
                 helper.because(e.getMessage() == null ? "it hung up" : e.getMessage());
@@ -259,6 +294,50 @@ public final class ShareServer {
         }
     }
 
+    /** Sends what is going on to someone watching, until they stop. */
+    private void show(Link link) throws IOException {
+        if (watchers.size() >= MAX_WATCHERS) {
+            return;
+        }
+        watchers.add(link);
+        Activity.watched(true);
+        try {
+            long seenEvent = 0;
+            while (true) {
+                long last = Activity.lastEvent();
+                String update = Activity.update(seenEvent, callsFor(link), running, describeHelpers());
+                seenEvent = last;
+                link.send(Protocol.WATCH, update.getBytes(StandardCharsets.UTF_8), false);
+                sleep(UPDATE_MILLIS);
+            }
+        } finally {
+            watchers.remove(link);
+            waitingCalls.remove(link);
+            Activity.watched(!watchers.isEmpty());
+        }
+    }
+
+    /** What one watcher has not seen yet; taking the calls for one leaves them for the others. */
+    private synchronized String callsFor(Link link) {
+        String fresh = Activity.takeCalls();
+        for (Link other : watchers) {
+            waitingCalls.merge(other, fresh, (a, b) -> a.length() + b.length() > MAX_CALL_BACKLOG || a.equals("[]") ? b
+                    : b.equals("[]") ? a : a.substring(0, a.length() - 1) + "," + b.substring(1));
+        }
+        String calls = waitingCalls.remove(link);
+        return calls == null ? "[]" : calls;
+    }
+
+    private String describeHelpers() {
+        List<String> all = new ArrayList<>();
+        for (Helper h : helpers) {
+            all.add("{\"name\":" + Activity.quote(h.name) + ",\"threads\":" + h.threads + ",\"window\":" + h.window
+                    + ",\"pending\":" + h.pending.size() + ",\"chunks\":" + h.total() + ",\"bytes\":" + h.link.bytesReceived()
+                    + ",\"seconds\":" + (System.nanoTime() - h.joined) / 1_000_000_000L + "}");
+        }
+        return "[" + String.join(",", all) + "]";
+    }
+
     /** Hangs up on a peer that has not shown it holds the key in time. */
     private record Doorkeeper(Socket peer) implements Runnable {
         static final Set<Socket> LET_IN = ConcurrentHashMap.newKeySet();
@@ -269,6 +348,11 @@ public final class ShareServer {
                 closeQuietly(peer);
             }
         }
+    }
+
+    /** A helper's connections are called name.1, name.2 and so on. */
+    private static String machine(String name) {
+        return name.replaceFirst("\\.\\d+$", "");
     }
 
     private synchronized String datapackHash() throws IOException {
@@ -355,9 +439,10 @@ public final class ShareServer {
         volatile int window;
         /** Why it left; the first reason counts, the rest follow from it. */
         private String reason;
-        /** Since the last {@link #steer}, guarded by this. */
+        /** Since the last {@link #steer}, guarded by this: chunks, their time in the helper's queues, the least any took without that, late ones. */
         private int done;
         private double seconds;
+        private double way = Double.MAX_VALUE;
         private int late;
         private long total;
         private long reported;
@@ -393,7 +478,7 @@ public final class ShareServer {
                         link.working();
                         open = true;
                         helpers.add(this);
-                        logger.log(System.Logger.Level.INFO, "helper " + name + " joined with " + threads + " threads");
+                        note(System.Logger.Level.INFO, "helper " + name + " joined with " + threads + " threads");
                     }
                     case Protocol.NAMES -> {
                         int dimension = body.getInt();
@@ -414,7 +499,7 @@ public final class ShareServer {
                     case Protocol.FAILED -> {
                         Pending failed = pending.remove(body.getInt());
                         if (failures++ % 1000 == 0) {
-                            logger.log(System.Logger.Level.WARNING, "helper " + name + " could not generate a chunk: "
+                            note(System.Logger.Level.WARNING, "helper " + name + " could not generate a chunk: "
                                     + Protocol.getString(body) + "; it is generated here (failure " + failures + ")");
                         }
                         if (failed != null) {
@@ -432,27 +517,32 @@ public final class ShareServer {
             if (chunk == null) {
                 return; // Late, and already generated here.
             }
+            int waited = body.getInt(body.position());
             int dimension = dimensions.getOrDefault(chunk.dimension, -1);
             String[] blocks = blockNames.getOrDefault(dimension, new String[0]);
             String[] biomes = biomeNames.getOrDefault(dimension, new String[0]);
             long n;
             synchronized (this) {
                 done++;
-                seconds += (System.nanoTime() - chunk.since) / 1e9;
+                seconds += waited / 1e6;
+                way = Math.min(way, (System.nanoTime() - chunk.since) / 1e9 - waited / 1e6);
                 n = total++;
             }
+            Activity.call(Activity.Call.HELPER, chunk.since, chunk.dimension, chunk.x, chunk.z);
             boolean check = n < CHECK_FIRST || n % CHECK_ONE_IN == 0;
             workers.execute(() -> {
-                if (banned.contains(name)) {
+                if (banned.contains(machine(name))) {
                     generateHere(chunk);
                     return;
                 }
                 try {
                     GeneratedChunk made = Protocol.decode(body, blocks, biomes);
                     if (check) {
+                        long began = System.nanoTime();
                         GeneratedChunk own = chunk.local.get();
+                        Activity.call(Activity.Call.CHECK, began, chunk.dimension, chunk.x, chunk.z);
                         if (!own.sameAs(made)) {
-                            banned.add(name);
+                            banned.add(machine(name));
                             because("it returned a wrong chunk");
                             link.close();
                         }
@@ -465,6 +555,10 @@ public final class ShareServer {
                     generateHere(chunk);
                 }
             });
+        }
+
+        synchronized long total() {
+            return total;
         }
 
         synchronized void because(String why) {
@@ -525,7 +619,10 @@ public final class ShareServer {
             for (Map.Entry<Integer, Pending> entry : pending.entrySet()) {
                 if (now - entry.getValue().since > LATE_NANOS && pending.remove(entry.getKey(), entry.getValue())) {
                     synchronized (this) {
-                        late++;
+                        if (late++ == 0) {
+                            Activity.event("WARNING", "helper " + name + " is late with chunk " + entry.getValue().x + ", "
+                                    + entry.getValue().z + "; it is generated here, and the helper gets less at once");
+                        }
                     }
                     generateHere(entry.getValue());
                 }
@@ -533,16 +630,18 @@ public final class ShareServer {
         }
 
         synchronized void steer() {
-            double delay = done == 0 ? 0 : seconds / done;
+            double wait = done == 0 ? 0 : seconds / done;
+            double far = done == 0 ? 0 : Math.max(0, way);
             if (late > 0) {
                 window = Math.max(threads, window / 2);
-            } else if (delay > LONG_SECONDS) {
+            } else if (wait > Math.max(LONG_WAIT, LONG_SHARE * far)) {
                 window = Math.max(threads, window * 4 / 5);
-            } else if (done > 0 && delay < SHORT_SECONDS && pending.size() > window / 2) {
+            } else if (done > 0 && wait < Math.max(SHORT_WAIT, SHORT_SHARE * far) && pending.size() > window / 2) {
                 window = Math.min(MAX_WINDOW, window + Math.max(2, window / 4));
             }
             done = 0;
             seconds = 0;
+            way = Double.MAX_VALUE;
             late = 0;
         }
 
@@ -574,7 +673,7 @@ public final class ShareServer {
                 }
             }
             left.forEach(ShareServer.this::generateHere);
-            logger.log(System.Logger.Level.INFO, String.format("helper %s is gone after %d chunks in %d s: %s; "
+            note(System.Logger.Level.INFO, String.format("helper %s is gone after %d chunks in %d s: %s; "
                     + "%d chunks moved here", name, total, (System.nanoTime() - joined) / 1_000_000_000L, reason, left.size()));
         }
     }
