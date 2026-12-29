@@ -188,7 +188,7 @@ fn raw_buffers_give_the_same_light() {
 fn light_that_would_enter_an_absent_section_is_refused() {
     let table = table();
     // A lamp (4) filling the top block section, under a light section the server does not keep.
-    let mut blocks = vec![0, 0, 0, -1].repeat(9 * SECTIONS);
+    let mut blocks = [0, 0, 0, -1].repeat(9 * SECTIONS);
     for s in 0..SECTIONS {
         blocks[(4 * SECTIONS + s) * BLOCK_INTS..][..BLOCK_INTS].copy_from_slice(&[
             if s == 2 { 4 } else { 0 },
@@ -197,7 +197,7 @@ fn light_that_would_enter_an_absent_section_is_refused() {
             0,
         ]);
     }
-    let mut run = |top: i32| {
+    let run = |top: i32| {
         let mut codes = vec![light::UNLIT; 9 * LAYERS];
         codes[4 * LAYERS..][..LAYERS].fill(light::DARK);
         codes[4 * LAYERS + 4] = top;

@@ -77,7 +77,7 @@ pub fn light_raw(table: &LightTable, request: Request) -> Option<()> {
             continue;
         }
         let mut list = Vec::with_capacity(sections);
-        for s in info.chunks_exact(BLOCK_INTS) {
+        for s in info.as_chunks::<BLOCK_INTS>().0 {
             list.push(if s[3] == 0 {
                 let state = u16::try_from(s[0]).ok()?;
                 ((state as usize) < table.len()).then_some(Section::Uniform(state))?
@@ -152,7 +152,7 @@ pub fn light_raw(table: &LightTable, request: Request) -> Option<()> {
     for (at, cells) in changed {
         request.light[at] = if let Some(cells) = cells {
             let out = &mut request.nibbles[at * NIBBLES..(at + 1) * NIBBLES];
-            for (byte, pair) in out.iter_mut().zip(cells.chunks_exact(2)) {
+            for (byte, pair) in out.iter_mut().zip(cells.as_chunks::<2>().0) {
                 *byte = pair[0] | pair[1] << 4;
             }
             light::CHANGED

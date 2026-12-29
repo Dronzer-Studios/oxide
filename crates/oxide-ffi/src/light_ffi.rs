@@ -27,11 +27,13 @@ pub unsafe extern "C" fn oxide_light_table(
         return std::ptr::null();
     }
     let masks: Vec<[u64; 4]> = from_raw_parts(masks, mask_count * 4)
-        .chunks_exact(4)
-        .map(|m| [m[0], m[1], m[2], m[3]])
-        .collect();
+        .as_chunks::<4>()
+        .0
+        .to_vec();
     let props: Vec<Props> = from_raw_parts(states, state_count * STATE_BYTES)
-        .chunks_exact(STATE_BYTES)
+        .as_chunks::<STATE_BYTES>()
+        .0
+        .iter()
         .map(|s| Props {
             emission: s[0].min(15),
             dampening: s[1].min(15),
