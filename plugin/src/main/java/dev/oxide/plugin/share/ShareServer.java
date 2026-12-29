@@ -200,11 +200,14 @@ public final class ShareServer {
                 return null;
             }
             helper = null;
-            int most = 0;
+            // By how much each thread already has to do. By room in the window, a helper whose window
+            // has grown would get everything, and one that has just joined nothing to grow with.
+            double least = Double.MAX_VALUE;
             for (Helper h : helpers) {
-                int room = h.window - h.pending.size();
-                if (h.open && room > most) {
-                    most = room;
+                int waiting = h.pending.size();
+                double load = (double) waiting / h.threads;
+                if (h.open && waiting < h.window && load < least) {
+                    least = load;
                     helper = h;
                 }
             }
