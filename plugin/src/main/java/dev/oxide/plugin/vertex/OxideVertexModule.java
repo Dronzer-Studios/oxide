@@ -1,6 +1,7 @@
 package dev.oxide.plugin.vertex;
 
 import dev.oxide.plugin.generator.GeneratorService;
+import dev.oxide.plugin.share.ShareServer;
 import dev.vertex.engine.api.ChunkStage;
 import dev.vertex.engine.api.ModuleContext;
 import dev.vertex.engine.api.VertexModule;
@@ -48,7 +49,21 @@ public final class OxideVertexModule implements VertexModule {
         // runs createBiomes and recomputes every climate sample -- 37% of generation time on a
         // heavy datapack, and unavoidable on the Bukkit path because CraftBukkit's
         // CustomWorldChunkManager samples the vanilla router before consulting any provider.
-        context.registerChunkGeneration(new OxideChunkHook(this.service, logger),
-                EnumSet.of(ChunkStage.BIOMES, ChunkStage.SURFACE, ChunkStage.CARVERS));
+        //
+        // FEATURES only with native-decoration on: the generated chunk then already carries its
+        // features, and the hook hands over their block entities, ticks and post-processing
+        // marks too. The server still places structures.
+        EnumSet<ChunkStage> stages = EnumSet.of(ChunkStage.BIOMES, ChunkStage.SURFACE, ChunkStage.CARVERS);
+        if (this.service.nativeDecoration()) {
+            stages.add(ChunkStage.FEATURES);
+        }
+        context.registerChunkGeneration(new OxideChunkHook(this.service, logger, ShareServer.start(this.service, logger)), stages);
+        if (Boolean.parseBoolean(this.service.setting("native-light", "true"))) {
+            try {
+                context.registerChunkLighter(new OxideLighter(this.service));
+            } catch (NoSuchMethodError | AbstractMethodError e) {
+                logger.log(System.Logger.Level.INFO, "this Vertex Engine lights new chunks itself; a newer one lets oxide do it");
+            }
+        }
     }
 }

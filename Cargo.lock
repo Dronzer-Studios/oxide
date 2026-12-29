@@ -842,6 +842,7 @@ dependencies = [
 name = "oxide-chunkgen"
 version = "0.1.0"
 dependencies = [
+ "ahash",
  "anyhow",
  "oxide-biome",
  "oxide-core",
@@ -864,7 +865,10 @@ dependencies = [
 name = "oxide-datapack"
 version = "0.1.0"
 dependencies = [
+ "ahash",
  "anyhow",
+ "fastnbt",
+ "flate2",
  "oxide-core",
  "serde",
  "serde_json",
@@ -880,8 +884,10 @@ dependencies = [
  "oxide-chunkgen",
  "oxide-core",
  "oxide-datapack",
+ "oxide-light",
  "oxide-noise",
  "pacside",
+ "rayon",
 ]
 
 [[package]]
@@ -892,6 +898,7 @@ dependencies = [
  "blake3",
  "clap",
  "fastnbt",
+ "flate2",
  "oxide-anvil",
  "oxide-biome",
  "oxide-chunkgen",
@@ -905,6 +912,18 @@ dependencies = [
  "serde_json",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "oxide-light"
+version = "0.1.0"
+dependencies = [
+ "ahash",
+ "anyhow",
+ "fastnbt",
+ "oxide-anvil",
+ "oxide-core",
+ "serde",
 ]
 
 [[package]]
@@ -923,11 +942,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "fastnbt",
+ "libc",
  "oxide-anvil",
+ "oxide-chunkgen",
  "oxide-core",
+ "oxide-ffi",
  "rayon",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -946,7 +967,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "fastnbt",
- "flate2",
  "oxide-biome",
  "oxide-chunkgen",
  "oxide-core",

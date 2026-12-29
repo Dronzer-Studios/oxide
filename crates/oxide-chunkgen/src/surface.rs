@@ -27,7 +27,7 @@ use oxide_core::{
 use oxide_datapack::{
     NoiseGeneratorSettings, SurfaceCondition, SurfaceRule, SurfaceType, VerticalAnchor,
 };
-use oxide_noise::{NoiseRouterEvaluator, RouterSlot, WorldPositionalFactory};
+use oxide_noise::{NoiseRouterEvaluator, NormalNoise, RouterSlot, WorldPositionalFactory};
 
 use crate::fill::local_index;
 
@@ -37,8 +37,13 @@ pub type BiomeTemperatures = HashMap<ResourceLocation, f32>;
 
 /// Column-invariant state, computed once per (x, z).
 struct Column {
+    x: i32,
+    z: i32,
     surface_depth: i32,
-    surface_secondary: f64,
+    /// Sampled on first read: only a `stone_depth` with a secondary depth range reads it, and
+    /// most columns never reach one. A pure function of (x, z), so when it is sampled does not
+    /// change its value.
+    surface_secondary: std::cell::Cell<Option<f64>>,
     min_surface_level: i32,
 }
 
@@ -50,10 +55,16 @@ struct Cursor {
     stone_depth_above: i32,
     stone_depth_below: i32,
     water_height: i32,
-    biome: ResourceLocation,
+    /// Index into the chunk's biome table (see [`ChunkBiomes`]), not an id: the rule tree asks
+    /// "is this biome one of ..." many times per position, and answers it from a precomputed
+    /// mask instead of comparing strings.
+    biome: usize,
 }
 
 const BAND_COUNT: usize = 64;
+
+/// Block positions per section, in [`local_index`] order.
+const SECTION_SLOTS: usize = 16 * 16 * 16;
 
 fn generate_clay_bands(random: &mut impl RandomSource) -> [BlockState; BAND_COUNT] {
     let terracotta = BlockState::new(ResourceLocation::minecraft("terracotta"));
@@ -81,7 +92,12 @@ fn generate_clay_bands(random: &mut impl RandomSource) -> [BlockState; BAND_COUN
 
     let mut i = (random.next_int_bounded(9) + 5) as usize;
     while i < BAND_COUNT {
-        make_band(&mut bands, i, (random.next_int_bounded(2) + 1) as usize, &white);
+        make_band(
+            &mut bands,
+            i,
+            (random.next_int_bounded(2) + 1) as usize,
+            &white,
+        );
         if i >= 1 && random.next_boolean() {
             make_band(&mut bands, i - 1, 1, &light_gray);
         }
@@ -127,6 +143,275 @@ fn make_band(
     }
 }
 
+/// The rule tree, compiled once per [`SurfaceSystem`]: every name the datapack spells as a
+/// string -- noises, randomizers, anchors, result blocks -- is resolved here, so evaluating a
+/// position does no hashing, no string comparison and no allocation.
+enum CompiledRule<'a> {
+    Sequence(Vec<CompiledRule<'a>>),
+    Condition(CompiledCondition<'a>, Box<CompiledRule<'a>>),
+    /// Index into [`SurfaceSystem::results`].
+    Block(usize),
+    Badlands,
+}
+
+/// The rule tree flattened into a straight-line program, evaluated by
+/// [`SurfaceSystem::eval_program`]. A `sequence` is its children laid end to end, and a
+/// `condition` is a test that jumps past its `then_run` when it fails: a `then_run` that
+/// places nothing falls through to the next sibling, exactly as the tree walk's `find_map` did.
+/// Conditions are tested in the tree walk's order, one at a time, so every memo and random
+/// draw happens the same way.
+#[derive(Clone)]
+enum Op<'a> {
+    Test {
+        condition: CompiledCondition<'a>,
+        /// The condition sat under this many `not`s, an odd number: test its inverse. The
+        /// inner condition is still evaluated exactly as the `Not` arm would.
+        negate: bool,
+        /// Where to continue when the test fails: the first op past this condition's
+        /// `then_run`.
+        skip: usize,
+    },
+    Block(usize),
+    Badlands,
+}
+
+/// Appends `rule`'s program to `ops`.
+fn flatten<'a>(rule: CompiledRule<'a>, ops: &mut Vec<Op<'a>>) {
+    match rule {
+        CompiledRule::Sequence(sequence) => {
+            for inner in sequence {
+                flatten(inner, ops);
+            }
+        }
+        CompiledRule::Condition(mut condition, then_run) => {
+            let mut negate = false;
+            while let CompiledCondition::Not(inner) = condition {
+                condition = *inner;
+                negate = !negate;
+            }
+            let at = ops.len();
+            ops.push(Op::Test {
+                condition,
+                negate,
+                skip: 0,
+            });
+            flatten(*then_run, ops);
+            let end = ops.len();
+            if let Op::Test { skip, .. } = &mut ops[at] {
+                *skip = end;
+            }
+        }
+        CompiledRule::Block(result) => ops.push(Op::Block(result)),
+        CompiledRule::Badlands => ops.push(Op::Badlands),
+    }
+}
+
+/// What is known about every position a specialised program (see [`fold`]) is offered. Both
+/// facts are plain functions of the position and its column.
+#[derive(Clone, Copy)]
+struct Facts<'f> {
+    /// The positions' y lies in `y_lo..=y_hi`.
+    y_lo: i32,
+    y_hi: i32,
+    /// The answer `above_preliminary_surface` gives at every one of them, when known.
+    above_preliminary_surface: Option<bool>,
+    /// Every one of them has this chunk biome (a number in `ChunkBiomes`), when known.
+    biome: Option<(&'f ChunkBiomes, usize)>,
+}
+
+impl Facts<'_> {
+    /// The value `condition` has at every position these facts describe, when they settle it
+    /// without reading anything else. `None` keeps the test, evaluated as usual.
+    fn known(&self, condition: &CompiledCondition<'_>) -> Option<bool> {
+        match condition {
+            // The table read `eval_condition` makes, for the one biome every position has.
+            CompiledCondition::Biome(set) => self
+                .biome
+                .map(|(biomes, biome)| biomes.masks[set * biomes.count + biome]),
+            // The evaluator's own order: `true_y` first, then `false_y`, and only between them
+            // a random draw. A settled answer is one the evaluator gives without drawing.
+            CompiledCondition::VerticalGradient {
+                true_y, false_y, ..
+            } => {
+                if self.y_hi <= *true_y {
+                    Some(true)
+                } else if self.y_lo > *true_y && self.y_lo >= *false_y {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            // `y + 0 >= anchor_y + surface_depth * 0`: y alone decides it.
+            CompiledCondition::YAbove {
+                anchor_y,
+                surface_depth_multiplier: 0,
+                add_stone_depth: false,
+            } => {
+                if self.y_lo >= *anchor_y {
+                    Some(true)
+                } else if self.y_hi < *anchor_y {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            CompiledCondition::AbovePreliminarySurface => self.above_preliminary_surface,
+            _ => None,
+        }
+    }
+
+    /// Pushes onto `edges` every y at which a condition in `ops` that [`Self::known`] settles
+    /// from y alone can change its answer: the lowest y of each new band.
+    fn y_edges(ops: &[Op<'_>], edges: &mut Vec<i32>) {
+        for op in ops {
+            let Op::Test { condition, .. } = op else {
+                continue;
+            };
+            match condition {
+                CompiledCondition::VerticalGradient {
+                    true_y, false_y, ..
+                } => {
+                    edges.push(true_y.saturating_add(1));
+                    edges.push(*false_y);
+                }
+                CompiledCondition::YAbove {
+                    anchor_y,
+                    surface_depth_multiplier: 0,
+                    add_stone_depth: false,
+                } => edges.push(*anchor_y),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Appends to `out` the part of `ops[start..end]` (one `sequence` level: a run of sibling
+/// items) still reachable at positions `facts` describes. A test those facts settle is
+/// dropped: one that holds is replaced by its `then_run` laid inline as a sibling (which is
+/// what a passing condition's `then_run` is: when it places nothing, evaluation falls through
+/// to the next sibling), and one that fails drops its `then_run`.
+///
+/// A settled test has no side effect to keep: it reads no memo and makes no draw (see
+/// [`Facts::known`]). Every other test stays, in the same order, so every memo and draw the
+/// full program makes at such a position the folded one makes too, and the first `block`
+/// reached is the same.
+///
+/// Returns whether this level always places a block, which makes every later sibling dead.
+fn fold<'a>(
+    ops: &[Op<'a>],
+    start: usize,
+    end: usize,
+    facts: &Facts<'_>,
+    out: &mut Vec<Op<'a>>,
+) -> bool {
+    let mut i = start;
+    while i < end {
+        match &ops[i] {
+            Op::Block(result) => {
+                out.push(Op::Block(*result));
+                return true;
+            }
+            Op::Badlands => {
+                out.push(Op::Badlands);
+                return true;
+            }
+            Op::Test {
+                condition,
+                negate,
+                skip,
+            } => {
+                match facts.known(condition).map(|value| value != *negate) {
+                    Some(true) => {
+                        if fold(ops, i + 1, *skip, facts, out) {
+                            return true;
+                        }
+                    }
+                    Some(false) => {}
+                    None => {
+                        let at = out.len();
+                        out.push(Op::Test {
+                            condition: condition.clone(),
+                            negate: *negate,
+                            skip: 0,
+                        });
+                        fold(ops, i + 1, *skip, facts, out);
+                        let after = out.len();
+                        if let Op::Test { skip, .. } = &mut out[at] {
+                            *skip = after;
+                        }
+                    }
+                }
+                i = *skip;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone)]
+enum CompiledCondition<'a> {
+    /// Index into [`SurfaceSystem::biome_sets`], and so into each chunk's biome masks.
+    Biome(usize),
+    /// A 2D noise threshold depends on the column only, so its answer is remembered per column
+    /// in memo slot `memo`.
+    Noise2d {
+        noise: Option<&'a NormalNoise>,
+        min: f64,
+        max: f64,
+        memo: usize,
+    },
+    Noise3d {
+        noise: Option<&'a NormalNoise>,
+        min: f64,
+        max: f64,
+    },
+    VerticalGradient {
+        random: WorldPositionalFactory,
+        true_y: i32,
+        false_y: i32,
+    },
+    YAbove {
+        anchor_y: i32,
+        surface_depth_multiplier: i32,
+        add_stone_depth: bool,
+    },
+    Water {
+        offset: i32,
+        surface_depth_multiplier: i32,
+        add_stone_depth: bool,
+    },
+    Temperature,
+    /// Column-only; remembered in memo slot `memo`.
+    Steep {
+        memo: usize,
+    },
+    Hole,
+    AbovePreliminarySurface,
+    StoneDepth {
+        offset: i32,
+        add_surface_depth: bool,
+        secondary_depth_range: i32,
+        ceiling: bool,
+    },
+    Not(Box<CompiledCondition<'a>>),
+}
+
+const MEMO_UNKNOWN: u8 = 0;
+const MEMO_FALSE: u8 = 1;
+const MEMO_TRUE: u8 = 2;
+
+/// What the rule tree needs to know about the biomes of one chunk, as small tables indexed by
+/// a per-chunk biome number.
+struct ChunkBiomes {
+    /// Per section: biome palette index -> chunk biome number.
+    section_maps: Vec<Vec<u16>>,
+    /// `biome_sets.len()` rows of `count` flags: is chunk biome `b` in biome set `s`?
+    masks: Vec<bool>,
+    /// Base temperature per chunk biome.
+    temperatures: Vec<f32>,
+    count: usize,
+}
+
 pub struct SurfaceSystem<'a> {
     settings: &'a NoiseGeneratorSettings,
     router: &'a NoiseRouterEvaluator,
@@ -140,17 +425,47 @@ pub struct SurfaceSystem<'a> {
     /// steps through a deep tree, once per column, so sharing the fill pass's caches is the
     /// difference between cheap and dominating the whole chunk.
     caches: Option<&'a oxide_noise::ChunkCaches>,
-    /// Built once rather than per column: these are looked up for every column in a chunk.
-    surface_noise_id: ResourceLocation,
-    surface_secondary_noise_id: ResourceLocation,
-    clay_bands_offset_id: ResourceLocation,
-    temperature_noise_id: ResourceLocation,
-    clay_bands: [BlockState; BAND_COUNT],
+    /// Resolved once rather than per column: these are sampled for every column in a chunk.
+    surface_noise: Option<&'a NormalNoise>,
+    surface_secondary_noise: Option<&'a NormalNoise>,
+    clay_bands_offset_noise: Option<&'a NormalNoise>,
+    temperature_noise: Option<&'a NormalNoise>,
+    /// Built on first use: only badlands columns read it, and building it costs an MD5 and 64
+    /// block states.
+    clay_bands: std::cell::OnceCell<[BlockState; BAND_COUNT]>,
+    /// The rule tree's program, folded for positions at or above the preliminary surface.
+    program: Vec<Op<'a>>,
+    /// The program folded for positions below the preliminary surface -- about 85% of those
+    /// offered -- once per y band: by `below_band_of_y[y - min_y]`. Band edges are every y at
+    /// which a test the fold settles from y alone changes its answer.
+    below_programs: Vec<Vec<Op<'a>>>,
+    below_band_of_y: Vec<u16>,
+    /// Whether a test in `below_programs` reads what the column walk carries down a run of
+    /// ground (stone depth above or below, water height). When none does, a position below the
+    /// preliminary surface is answered from its own y, column and biome alone, which is what
+    /// lets [`Self::apply_bulk_section`] handle the sections below every column's surface
+    /// without walking the columns down to them.
+    below_reads_run_state: bool,
+    /// The state each `Block` rule places, by the index the compiled rule carries.
+    results: Vec<&'a BlockState>,
+    /// The id list of each `biome` condition, by the index the compiled condition carries.
+    biome_sets: Vec<&'a [ResourceLocation]>,
+    /// One slot per column-only condition, cleared at the start of every column.
+    memo: Vec<std::cell::Cell<u8>>,
+    /// Column-only values the badlands rule and the temperature condition read.
+    band_offset: std::cell::Cell<Option<i32>>,
+    temperature_offset: std::cell::Cell<Option<f32>>,
+}
+
+/// Scratch state for [`SurfaceSystem::compile_rule`].
+#[derive(Default)]
+struct Compiler<'a> {
+    results: Vec<&'a BlockState>,
+    biome_sets: Vec<&'a [ResourceLocation]>,
+    memo_slots: usize,
     /// `noise_threshold`-style conditions name their randomizer by string, and deriving a
-    /// factory from that name costs an MD5 of it. The names are a handful of constants out of
-    /// the rule tree and the derivation is pure, so each is derived once per chunk instead of
-    /// once per block considered -- the profile had 2.5% of generation sitting in MD5.
-    named_randoms: std::cell::RefCell<Vec<(String, WorldPositionalFactory)>>,
+    /// factory from that name costs an MD5 of it. Each distinct name is derived once.
+    named_randoms: Vec<(&'a str, WorldPositionalFactory)>,
 }
 
 impl<'a> SurfaceSystem<'a> {
@@ -159,38 +474,109 @@ impl<'a> SurfaceSystem<'a> {
         router: &'a NoiseRouterEvaluator,
         biome_temperatures: &'a BiomeTemperatures,
     ) -> Self {
-        let mut clay_random = router
-            .positional_factory()
-            .from_hash_of("minecraft:clay_bands");
-        let clay_bands = generate_clay_bands(&mut clay_random);
+        let min_y = settings.noise.min_y;
+        let height = settings.noise.height;
+        let mut compiler = Compiler::default();
+        let rule = compile_rule(&settings.surface_rule, router, min_y, height, &mut compiler);
+        let mut full = Vec::new();
+        flatten(rule, &mut full);
+        let world = Facts {
+            y_lo: min_y,
+            y_hi: min_y + height - 1,
+            above_preliminary_surface: Some(true),
+            biome: None,
+        };
+        let mut program = Vec::new();
+        fold(&full, 0, full.len(), &world, &mut program);
+        // Below the surface, folded twice: first by the surface fact alone, which leaves a
+        // handful of ops, and then that small program by y band.
+        let below_facts = Facts {
+            above_preliminary_surface: Some(false),
+            ..world
+        };
+        let mut below = Vec::new();
+        fold(&full, 0, full.len(), &below_facts, &mut below);
+        let mut edges = Vec::new();
+        Facts::y_edges(&below, &mut edges);
+        let mut below_band_of_y = Vec::with_capacity(height.max(0) as usize);
+        let mut below_programs = Vec::new();
+        let mut band_lo = world.y_lo;
+        for y in world.y_lo..=world.y_hi {
+            let band_ends = y == world.y_hi || edges.contains(&(y + 1));
+            below_band_of_y.push(below_programs.len() as u16);
+            if band_ends {
+                let facts = Facts {
+                    y_lo: band_lo,
+                    y_hi: y,
+                    ..below_facts
+                };
+                let mut ops = Vec::new();
+                fold(&below, 0, below.len(), &facts, &mut ops);
+                below_programs.push(ops);
+                band_lo = y + 1;
+            }
+        }
+        let below_reads_run_state = below_programs
+            .iter()
+            .flatten()
+            .any(|op| matches!(op, Op::Test { condition, .. } if reads_run_state(condition)));
+        let memo = (0..compiler.memo_slots)
+            .map(|_| std::cell::Cell::new(MEMO_UNKNOWN))
+            .collect();
 
         Self {
             settings,
             router,
             biome_temperatures,
-            min_y: settings.noise.min_y,
-            height: settings.noise.height,
+            min_y,
+            height,
             ocean_floor: None,
             caches: None,
-            surface_noise_id: ResourceLocation::minecraft("surface"),
-            surface_secondary_noise_id: ResourceLocation::minecraft("surface_secondary"),
-            clay_bands_offset_id: ResourceLocation::minecraft("clay_bands_offset"),
-            temperature_noise_id: ResourceLocation::minecraft("temperature"),
-            clay_bands,
-            named_randoms: std::cell::RefCell::new(Vec::new()),
+            surface_noise: router.noise(&ResourceLocation::minecraft("surface")),
+            surface_secondary_noise: router
+                .noise(&ResourceLocation::minecraft("surface_secondary")),
+            clay_bands_offset_noise: router
+                .noise(&ResourceLocation::minecraft("clay_bands_offset")),
+            temperature_noise: router.noise(&ResourceLocation::minecraft("temperature")),
+            clay_bands: std::cell::OnceCell::new(),
+            program,
+            below_programs,
+            below_band_of_y,
+            below_reads_run_state,
+            results: compiler.results,
+            biome_sets: compiler.biome_sets,
+            memo,
+            band_offset: std::cell::Cell::new(None),
+            temperature_offset: std::cell::Cell::new(None),
+        }
+    }
+
+    fn clay_bands(&self) -> &[BlockState; BAND_COUNT] {
+        self.clay_bands.get_or_init(|| {
+            let mut clay_random = self
+                .router
+                .positional_factory()
+                .from_hash_of("minecraft:clay_bands");
+            generate_clay_bands(&mut clay_random)
+        })
+    }
+
+    /// The state a rule result stands for. Results past the rule tree's own are the clay
+    /// bands, in band order.
+    fn result_state(&self, result: usize) -> &BlockState {
+        match self.results.get(result) {
+            Some(state) => state,
+            None => &self.clay_bands()[result - self.results.len()],
         }
     }
 
     /// Rewrites `chunk`'s `default_block` positions per the rule tree. Positions holding fluid
     /// or air are never rewritten -- vanilla only offers the rule tree a stone position.
     ///
-    /// The column scan reads *palette indices*, never `BlockState` values. A chunk is ~98k
-    /// positions and the old scan cloned a `BlockState` -- a `ResourceLocation` plus a
-    /// `BTreeMap<String, String>` -- at every one of them, then answered "is this air?" by
-    /// comparing strings. `perf` put ~15% of total generation time in `malloc`/`free`,
-    /// `BTreeMap::clone_subtree`, `BTreeMap::eq` and `drop_glue<BlockState>` because of it.
-    /// Classifying each section's palette once up front (see [`SectionClass`]) turns the inner
-    /// loop into `u32` compares against three precomputed indices, with zero allocation.
+    /// The column scan reads and writes *palette indices*, never `BlockState` values: each
+    /// section's palette is classified once up front (see [`SectionClass`]), each biome is a
+    /// small number (see [`ChunkBiomes`]), and a rule result is interned into a section's
+    /// palette the first time that section receives it.
     pub fn apply(
         &mut self,
         chunk: &mut ChunkData,
@@ -199,12 +585,11 @@ impl<'a> SurfaceSystem<'a> {
     ) {
         self.caches = Some(caches);
         self.ocean_floor = chunk.heightmaps.get(&HeightmapType::OceanFloorWg).cloned();
-        let rule = &self.settings.surface_rule;
         let top_y = self.min_y + self.height - 1;
 
         // One pass over each section's palette (a handful of entries), rather than one
         // classification per block position.
-        let mut classes: Vec<SectionClass> = chunk
+        let classes: Vec<SectionClass> = chunk
             .sections
             .iter()
             .map(|section| {
@@ -215,12 +600,81 @@ impl<'a> SurfaceSystem<'a> {
                 )
             })
             .collect();
+        let biomes = self.chunk_biomes(chunk);
+        // Per program (0 = at or above the surface, 1 + band below it) and chunk biome, that
+        // program with every `biome` test settled, folded on first use. Half of all tests the
+        // scan makes are biome tests, and a chunk holds only a few biomes.
+        let mut specialised: Vec<Option<Vec<Op<'a>>>> =
+            vec![None; (1 + self.below_programs.len()) * biomes.count];
+        // Per section, per rule result: the palette index that result has in that section,
+        // once it has been written there. `u32::MAX` = not interned yet.
+        let result_count = self.results.len() + BAND_COUNT;
+        let mut result_index = vec![u32::MAX; chunk.sections.len() * result_count];
+        // Every position's kind, read off the chunk once, in slot order per section. The scan
+        // of a column only ever reads positions it has not written yet (the current one, and
+        // the run below it), and each column reads only itself, so reading the kinds before
+        // any write is the same as reading them as the scan goes.
+        let mut kinds: Vec<BlockKind> = Vec::with_capacity(chunk.sections.len() * SECTION_SLOTS);
+        for (section, class) in chunk.sections.iter().zip(&classes) {
+            let start = kinds.len();
+            if class.all_air {
+                kinds.resize(start + SECTION_SLOTS, BlockKind::Air);
+            } else {
+                kinds.extend(
+                    section
+                        .block_states
+                        .indices()
+                        .iter()
+                        .map(|&index| class.kind(index)),
+                );
+            }
+            debug_assert_eq!(kinds.len(), start + SECTION_SLOTS);
+        }
+
+        // Column state for all 256 columns, in the scan's (z, x) order. Every value in it is a
+        // pure function of (x, z), so computing them before the scan rather than as it goes
+        // changes none of them.
+        let mut columns = Vec::with_capacity(256);
+        for local_z in 0..16usize {
+            let z = pos.min_block_z() + local_z as i32;
+            for local_x in 0..16usize {
+                let x = pos.min_block_x() + local_x as i32;
+                columns.push(self.column_state(x, z));
+            }
+        }
+        // The lowest sections lie wholly below every column's preliminary surface, so each of
+        // their positions is offered only its y band's below-surface program. When those
+        // programs read no run state, the column walk stops above them and they are done a
+        // section at a time (see `apply_bulk_section`). A section receives writes only from
+        // its own positions, so splitting the work by section keeps each section's writes,
+        // and with them its palette's first-write order, as they were.
+        let lowest_surface = columns
+            .iter()
+            .map(|column| column.min_surface_level)
+            .min()
+            .unwrap_or(i32::MIN);
+        let bulk_sections = if self.below_reads_run_state {
+            0
+        } else {
+            (0..chunk.sections.len())
+                .take_while(|&section_index| {
+                    let section_max_y = self.min_y + section_index as i32 * 16 + 15;
+                    section_max_y < lowest_surface && section_max_y <= top_y
+                })
+                .count()
+        };
 
         for local_z in 0..16usize {
             let z = pos.min_block_z() + local_z as i32;
             for local_x in 0..16usize {
                 let x = pos.min_block_x() + local_x as i32;
-                let column = self.column_state(x, z);
+                let column = &columns[local_z * 16 + local_x];
+                let column_slot = local_index(local_x, 0, local_z);
+                for slot in &self.memo {
+                    slot.set(MEMO_UNKNOWN);
+                }
+                self.band_offset.set(None);
+                self.temperature_offset.set(None);
 
                 let mut stone_depth_above = 0;
                 let mut water_height = i32::MIN;
@@ -228,81 +682,369 @@ impl<'a> SurfaceSystem<'a> {
                 // derived without rescanning for every y.
                 let mut run_bottom = i32::MAX;
 
-                for y in (self.min_y..=top_y).rev() {
-                    let Some(kind) = self.classify(chunk, &classes, local_x, y, local_z) else {
+                // The walk carries state only downward, and nothing below `bulk_sections`
+                // reads it, so it can stop there.
+                for section_index in (bulk_sections..chunk.sections.len()).rev() {
+                    let section_min_y = self.min_y + section_index as i32 * 16;
+                    if section_min_y > top_y {
                         continue;
-                    };
-
-                    if kind == BlockKind::Air {
+                    }
+                    if classes[section_index].all_air {
+                        // Sixteen air positions: exactly what the per-block arm below does.
                         stone_depth_above = 0;
                         water_height = i32::MIN;
                         run_bottom = i32::MAX;
                         continue;
                     }
-                    if kind == BlockKind::DefaultFluid {
-                        // PARITY-CHECK: vanilla records the position *above* the fluid column.
-                        water_height = y + 1;
-                        stone_depth_above = 0;
-                        run_bottom = i32::MAX;
-                        continue;
-                    }
+                    for local_y in (0..16usize).rev() {
+                        let y = section_min_y + local_y as i32;
+                        let slot = local_index(local_x, local_y, local_z);
+                        let kind = kinds[section_index * SECTION_SLOTS + slot];
 
-                    if run_bottom > y {
-                        run_bottom = self.run_bottom(chunk, &classes, local_x, y, local_z);
-                    }
-                    stone_depth_above += 1;
-                    let stone_depth_below = y - run_bottom + 1;
-
-                    if kind != BlockKind::DefaultBlock {
-                        continue;
-                    }
-
-                    let cursor = Cursor {
-                        x,
-                        y,
-                        z,
-                        stone_depth_above,
-                        stone_depth_below,
-                        water_height,
-                        biome: self.biome_at(chunk, local_x, y, local_z),
-                    };
-                    if let Some(result) = self.eval_rule(rule, &cursor, &column) {
-                        self.set_block(chunk, local_x, y, local_z, result);
-                        // A write can intern a palette entry this section did not have, which
-                        // would leave its cached classification short an index. Re-derive just
-                        // that section's -- once per actual write, not per position scanned.
-                        if let Some(si) = self.section_of(y) {
-                            if let (Some(section), Some(slot)) =
-                                (chunk.sections.get(si), classes.get_mut(si))
-                            {
-                                *slot = SectionClass::of(
-                                    section.block_states.palette(),
-                                    &self.settings.default_block,
-                                    &self.settings.default_fluid,
-                                );
-                            }
+                        if kind == BlockKind::Air {
+                            stone_depth_above = 0;
+                            water_height = i32::MIN;
+                            run_bottom = i32::MAX;
+                            continue;
                         }
+                        if kind == BlockKind::DefaultFluid {
+                            // The position above the *top* of the fluid, kept on the way down: it
+                            // says how deep the floor lies. The stone depth carries through a
+                            // fluid; only air resets it.
+                            if water_height == i32::MIN {
+                                water_height = y + 1;
+                            }
+                            run_bottom = i32::MAX;
+                            continue;
+                        }
+
+                        if run_bottom > y {
+                            run_bottom = self.run_bottom(&kinds, column_slot, y);
+                        }
+                        stone_depth_above += 1;
+                        let stone_depth_below = y - run_bottom + 1;
+
+                        if kind != BlockKind::DefaultBlock {
+                            continue;
+                        }
+
+                        let quart = ((local_y / 4) * 4 + local_z / 4) * 4 + local_x / 4;
+                        let biome_palette_index =
+                            chunk.sections[section_index].biomes.indices()[quart];
+                        let cursor = Cursor {
+                            x,
+                            y,
+                            z,
+                            stone_depth_above,
+                            stone_depth_below,
+                            water_height,
+                            biome: biomes.section_maps[section_index][biome_palette_index as usize]
+                                as usize,
+                        };
+                        let base = if y >= column.min_surface_level {
+                            0
+                        } else {
+                            1 + self.below_band_of_y[(y - self.min_y) as usize] as usize
+                        };
+                        let program = specialised[base * biomes.count + cursor.biome]
+                            .get_or_insert_with(|| {
+                                let ops = match base {
+                                    0 => &self.program,
+                                    band => &self.below_programs[band - 1],
+                                };
+                                let facts = Facts {
+                                    y_lo: self.min_y,
+                                    y_hi: top_y,
+                                    above_preliminary_surface: None,
+                                    biome: Some((&biomes, cursor.biome)),
+                                };
+                                let mut folded = Vec::new();
+                                fold(ops, 0, ops.len(), &facts, &mut folded);
+                                folded
+                            });
+                        let Some(result) = self.eval_program(program, &cursor, column, &biomes)
+                        else {
+                            continue;
+                        };
+                        let cached = &mut result_index[section_index * result_count + result];
+                        let block_states = &mut chunk.sections[section_index].block_states;
+                        if *cached == u32::MAX {
+                            // Interning can add a palette entry this section did not have. No
+                            // classification needs it: kinds were read up front, and a written
+                            // position is never read again.
+                            *cached =
+                                block_states.index_of_or_insert(self.result_state(result).clone());
+                        }
+                        block_states.set_index(slot, *cached);
                     }
                 }
             }
+        }
+
+        if bulk_sections == 0 {
+            return;
+        }
+        // Each below-surface band's program folded once per chunk biome: a band that, for a
+        // given biome, always places one block or never places anything needs no evaluation.
+        let shapes = self.below_shapes(&biomes, top_y);
+        for section_index in 0..bulk_sections {
+            if classes[section_index].all_air {
+                continue;
+            }
+            self.apply_bulk_section(
+                chunk,
+                section_index,
+                &kinds[section_index * SECTION_SLOTS..(section_index + 1) * SECTION_SLOTS],
+                &biomes,
+                &shapes,
+                &columns,
+                &mut result_index[section_index * result_count..(section_index + 1) * result_count],
+            );
+        }
+    }
+
+    /// Per below-surface band and chunk biome (`band * biomes.count + biome`): what the band's
+    /// program does at a position of that biome. The fold settles only the `biome` tests, from
+    /// the same mask table [`Self::eval_condition`] reads, and keeps every other test.
+    fn below_shapes(&self, biomes: &ChunkBiomes, top_y: i32) -> Vec<BandShape> {
+        let mut shapes = Vec::with_capacity(self.below_programs.len() * biomes.count);
+        let mut folded = Vec::new();
+        for program in &self.below_programs {
+            for biome in 0..biomes.count {
+                folded.clear();
+                let facts = Facts {
+                    y_lo: self.min_y,
+                    y_hi: top_y,
+                    above_preliminary_surface: Some(false),
+                    biome: Some((biomes, biome)),
+                };
+                fold(program, 0, program.len(), &facts, &mut folded);
+                shapes.push(match folded.first() {
+                    None => BandShape::Empty,
+                    Some(Op::Block(result)) => BandShape::Const(*result),
+                    Some(_) => BandShape::Eval,
+                });
+            }
+        }
+        shapes
+    }
+
+    /// The surface pass over one section that lies wholly below every column's preliminary
+    /// surface, given that the below-surface programs read no run state (see
+    /// [`Self::below_reads_run_state`]). Writes exactly what the column walk would: every
+    /// `default_block` position gets its y band's program result.
+    ///
+    /// When every position the section would write gets one and the same result, the order of
+    /// the writes cannot show: the section's palette gains that one state at its first write
+    /// either way. The section is then written layer by layer. Otherwise the positions are
+    /// visited in the column walk's own order -- columns in (z, x) order, each from the top
+    /// down -- so every state is interned into the palette in the same order as before.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_bulk_section(
+        &self,
+        chunk: &mut ChunkData,
+        section_index: usize,
+        kinds: &[BlockKind],
+        biomes: &ChunkBiomes,
+        shapes: &[BandShape],
+        columns: &[Column],
+        result_index: &mut [u32],
+    ) {
+        let section_min_y = self.min_y + section_index as i32 * 16;
+        let section_biomes = &biomes.section_maps[section_index];
+        let band_of = |local_y: usize| {
+            self.below_band_of_y[(section_min_y + local_y as i32 - self.min_y) as usize] as usize
+        };
+
+        // The one shape every biome of the section gives each layer, if they agree.
+        let mut layers = [BandShape::Empty; 16];
+        let mut single: Option<usize> = None;
+        let mut uniform = true;
+        for (local_y, layer) in layers.iter_mut().enumerate() {
+            let row = &shapes[band_of(local_y) * biomes.count..][..biomes.count];
+            let mut agreed: Option<BandShape> = None;
+            for &biome in section_biomes {
+                let shape = row[biome as usize];
+                match agreed {
+                    None => agreed = Some(shape),
+                    Some(known) if known == shape => {}
+                    Some(_) => uniform = false,
+                }
+            }
+            match agreed.unwrap_or(BandShape::Empty) {
+                BandShape::Empty => *layer = BandShape::Empty,
+                BandShape::Const(result) => {
+                    *layer = BandShape::Const(result);
+                    if single.is_some_and(|known| known != result) {
+                        uniform = false;
+                    }
+                    single = Some(result);
+                }
+                BandShape::Eval => uniform = false,
+            }
+        }
+
+        if uniform {
+            let Some(result) = single else {
+                return;
+            };
+            let written = |layer: &BandShape, local_y: usize| {
+                matches!(layer, BandShape::Const(_))
+                    && kinds[local_y * 256..(local_y + 1) * 256].contains(&BlockKind::DefaultBlock)
+            };
+            if !layers
+                .iter()
+                .enumerate()
+                .any(|(local_y, layer)| written(layer, local_y))
+            {
+                return;
+            }
+            let block_states = &mut chunk.sections[section_index].block_states;
+            let cached = &mut result_index[result];
+            if *cached == u32::MAX {
+                *cached = block_states.index_of_or_insert(self.result_state(result).clone());
+            }
+            let index = *cached;
+            for (local_y, layer) in layers.iter().enumerate() {
+                if !matches!(layer, BandShape::Const(_)) {
+                    continue;
+                }
+                let base = local_y * 256;
+                for (offset, &kind) in kinds[base..base + 256].iter().enumerate() {
+                    if kind == BlockKind::DefaultBlock {
+                        block_states.set_index(base + offset, index);
+                    }
+                }
+            }
+            return;
+        }
+
+        for local_z in 0..16usize {
+            for local_x in 0..16usize {
+                let column = &columns[local_z * 16 + local_x];
+                // Column-only memos are caches of pure values: clearing them here only means
+                // a value is computed again, with the same result.
+                for slot in &self.memo {
+                    slot.set(MEMO_UNKNOWN);
+                }
+                self.band_offset.set(None);
+                self.temperature_offset.set(None);
+                for local_y in (0..16usize).rev() {
+                    let slot = local_index(local_x, local_y, local_z);
+                    if kinds[slot] != BlockKind::DefaultBlock {
+                        continue;
+                    }
+                    let quart = ((local_y / 4) * 4 + local_z / 4) * 4 + local_x / 4;
+                    let biome_palette_index = chunk.sections[section_index].biomes.indices()[quart];
+                    let biome = section_biomes[biome_palette_index as usize] as usize;
+                    let band = band_of(local_y);
+                    let result = match shapes[band * biomes.count + biome] {
+                        BandShape::Empty => continue,
+                        BandShape::Const(result) => result,
+                        BandShape::Eval => {
+                            // The run-state fields are never read here (see
+                            // `below_reads_run_state`); any value would do.
+                            let cursor = Cursor {
+                                x: column.x,
+                                y: section_min_y + local_y as i32,
+                                z: column.z,
+                                stone_depth_above: 1,
+                                stone_depth_below: 1,
+                                water_height: i32::MIN,
+                                biome,
+                            };
+                            match self.eval_program(
+                                &self.below_programs[band],
+                                &cursor,
+                                column,
+                                biomes,
+                            ) {
+                                Some(result) => result,
+                                None => continue,
+                            }
+                        }
+                    };
+                    let cached = &mut result_index[result];
+                    let block_states = &mut chunk.sections[section_index].block_states;
+                    if *cached == u32::MAX {
+                        *cached =
+                            block_states.index_of_or_insert(self.result_state(result).clone());
+                    }
+                    block_states.set_index(slot, *cached);
+                }
+            }
+        }
+    }
+
+    /// Numbers the distinct biomes of `chunk` and answers every biome question the rule tree
+    /// can ask about them, once.
+    fn chunk_biomes(&self, chunk: &ChunkData) -> ChunkBiomes {
+        let mut ids: Vec<&ResourceLocation> = Vec::new();
+        let section_maps: Vec<Vec<u16>> = chunk
+            .sections
+            .iter()
+            .map(|section| {
+                section
+                    .biomes
+                    .palette()
+                    .iter()
+                    .map(|id| match ids.iter().position(|known| *known == id) {
+                        Some(index) => index as u16,
+                        None => {
+                            ids.push(id);
+                            (ids.len() - 1) as u16
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let count = ids.len();
+        let mut masks = Vec::with_capacity(self.biome_sets.len() * count);
+        for set in &self.biome_sets {
+            for id in &ids {
+                masks.push(set.contains(id));
+            }
+        }
+        let temperatures = ids
+            .iter()
+            .map(|id| self.biome_temperatures.get(*id).copied().unwrap_or(0.5))
+            .collect();
+        ChunkBiomes {
+            section_maps,
+            masks,
+            temperatures,
+            count,
         }
     }
 
     /// PARITY-CHECK: `surface` noise scaled by 2.75, offset 3.0, plus a quarter of a
     /// per-column random -- vanilla's `SurfaceSystem#getSurfaceDepth`, reconstructed.
     fn column_state(&self, x: i32, z: i32) -> Column {
-        let surface = self.sample_noise(&self.surface_noise_id, x as f64, 0.0, z as f64);
+        let surface = sample_noise(self.surface_noise, x as f64, 0.0, z as f64);
         let mut random = self.router.positional_factory().at(x, 0, z);
         let surface_depth = (surface * 2.75 + 3.0 + random.next_double() * 0.25) as i32;
         Column {
+            x,
+            z,
             surface_depth,
-            surface_secondary: self.sample_noise(
-                &self.surface_secondary_noise_id,
-                x as f64,
-                0.0,
-                z as f64,
-            ),
+            surface_secondary: std::cell::Cell::new(None),
             min_surface_level: self.sample(RouterSlot::PreliminarySurfaceLevel, x, 0, z) as i32,
+        }
+    }
+
+    fn surface_secondary(&self, column: &Column) -> f64 {
+        match column.surface_secondary.get() {
+            Some(value) => value,
+            None => {
+                let value = sample_noise(
+                    self.surface_secondary_noise,
+                    column.x as f64,
+                    0.0,
+                    column.z as f64,
+                );
+                column.surface_secondary.set(Some(value));
+                value
+            }
         }
     }
 
@@ -314,28 +1056,16 @@ impl<'a> SurfaceSystem<'a> {
         }
     }
 
-    fn sample_noise(&self, id: &ResourceLocation, x: f64, y: f64, z: f64) -> f64 {
-        match self.router.noise(id) {
-            Some(noise) => noise.get_value(x, y, z),
-            // A datapack without the noise the rules ask for: 0.0 keeps the pass running
-            // rather than aborting a chunk, and reads as "no contribution".
-            None => 0.0,
-        }
-    }
-
-    /// Lowest y of the contiguous non-air, non-fluid run containing `y`.
-    fn run_bottom(
-        &self,
-        chunk: &ChunkData,
-        classes: &[SectionClass],
-        local_x: usize,
-        y: i32,
-        local_z: usize,
-    ) -> i32 {
+    /// Lowest y of the contiguous non-air, non-fluid run containing `y`, read off the chunk's
+    /// up-front `kinds` for the column whose slot at local y 0 is `column_slot`.
+    fn run_bottom(&self, kinds: &[BlockKind], column_slot: usize, y: i32) -> i32 {
         let mut bottom = y;
         while bottom > self.min_y {
-            match self.classify(chunk, classes, local_x, bottom - 1, local_z) {
-                Some(kind) if kind != BlockKind::Air && kind != BlockKind::DefaultFluid => {
+            let below = (bottom - 1 - self.min_y) as usize;
+            let section_index = below / 16;
+            let local_y = below % 16;
+            match kinds.get(section_index * SECTION_SLOTS + local_y * 256 + column_slot) {
+                Some(&kind) if kind != BlockKind::Air && kind != BlockKind::DefaultFluid => {
                     bottom -= 1;
                 }
                 _ => break,
@@ -344,112 +1074,109 @@ impl<'a> SurfaceSystem<'a> {
         bottom
     }
 
-    fn eval_rule(
+    /// The result index of the first `block` rule whose enclosing conditions all hold.
+    fn eval_program(
         &self,
-        rule: &SurfaceRule,
+        program: &[Op<'a>],
         cursor: &Cursor,
         column: &Column,
-    ) -> Option<BlockState> {
-        match rule {
-            SurfaceRule::Sequence { sequence } => sequence
-                .iter()
-                .find_map(|inner| self.eval_rule(inner, cursor, column)),
-            SurfaceRule::Condition { if_true, then_run } => {
-                if self.eval_condition(if_true, cursor, column) {
-                    self.eval_rule(then_run, cursor, column)
-                } else {
-                    None
-                }
-            }
-            SurfaceRule::Block { result_state } => Some(result_state.clone()),
-            SurfaceRule::Badlands {} => {
-                let offset_noise = self.router.noise(&self.clay_bands_offset_id);
-                let offset = match offset_noise {
-                    Some(noise) => {
-                        (noise.get_value(cursor.x as f64, 0.0, cursor.z as f64) * 4.0).round()
-                            as i32
+        biomes: &ChunkBiomes,
+    ) -> Option<usize> {
+        let mut pc = 0;
+        while let Some(op) = program.get(pc) {
+            match op {
+                Op::Test {
+                    condition,
+                    negate,
+                    skip,
+                } => {
+                    if self.eval_condition(condition, cursor, column, biomes) != *negate {
+                        pc += 1;
+                    } else {
+                        pc = *skip;
                     }
-                    None => 0,
-                };
-                let band = (cursor.y + offset).rem_euclid(BAND_COUNT as i32) as usize;
-                Some(self.clay_bands[band].clone())
+                }
+                Op::Block(result) => return Some(*result),
+                Op::Badlands => return Some(self.badlands(cursor)),
             }
         }
+        None
     }
 
-    /// The positional factory a rule's named randomizer forks to, derived once per name.
-    fn named_random(&self, name: &str) -> WorldPositionalFactory {
-        if let Some((_, factory)) = self
-            .named_randoms
-            .borrow()
-            .iter()
-            .find(|(known, _)| known == name)
-        {
-            return factory.clone();
-        }
-        let factory = self
-            .router
-            .positional_factory()
-            .from_hash_of(name)
-            .fork_positional();
-        self.named_randoms
-            .borrow_mut()
-            .push((name.to_string(), factory.clone()));
-        factory
+    /// The `bandlands` rule's result: a clay band picked by y and a per-column offset.
+    fn badlands(&self, cursor: &Cursor) -> usize {
+        let offset = match self.band_offset.get() {
+            Some(offset) => offset,
+            None => {
+                let offset = match self.clay_bands_offset_noise {
+                    Some(noise) => (noise.get_value(cursor.x as f64, 0.0, cursor.z as f64) * 4.0)
+                        .round() as i32,
+                    None => 0,
+                };
+                self.band_offset.set(Some(offset));
+                offset
+            }
+        };
+        let band = (cursor.y + offset).rem_euclid(BAND_COUNT as i32) as usize;
+        self.results.len() + band
     }
 
     fn eval_condition(
         &self,
-        condition: &SurfaceCondition,
+        condition: &CompiledCondition<'a>,
         cursor: &Cursor,
         column: &Column,
+        biomes: &ChunkBiomes,
     ) -> bool {
         match condition {
-            SurfaceCondition::Biome { biome_is } => biome_is.contains(&cursor.biome),
+            CompiledCondition::Biome(set) => biomes.masks[set * biomes.count + cursor.biome],
 
-            SurfaceCondition::NoiseThreshold {
+            CompiledCondition::Noise2d {
                 noise,
-                min_threshold,
-                max_threshold,
-                is_3d,
-            } => {
-                let y = if *is_3d { cursor.y as f64 } else { 0.0 };
-                let value = match self.router.noise(noise) {
-                    Some(n) => n.get_value(cursor.x as f64, y, cursor.z as f64),
-                    None => return false,
-                };
-                value >= *min_threshold && value <= *max_threshold
-            }
+                min,
+                max,
+                memo,
+            } => self.memoized(*memo, || match noise {
+                Some(n) => {
+                    let value = n.get_value(cursor.x as f64, 0.0, cursor.z as f64);
+                    value >= *min && value <= *max
+                }
+                None => false,
+            }),
+
+            CompiledCondition::Noise3d { noise, min, max } => match noise {
+                Some(n) => {
+                    let value = n.get_value(cursor.x as f64, cursor.y as f64, cursor.z as f64);
+                    value >= *min && value <= *max
+                }
+                None => false,
+            },
 
             // PARITY-CHECK: linear probability between the two anchors, sampled from the
             // shared positional factory keyed by `random_name` -- vanilla's
             // `SurfaceRules.VerticalGradientConditionSource`, reconstructed.
-            SurfaceCondition::VerticalGradient {
-                random_name,
-                true_at_and_below,
-                false_at_and_above,
+            CompiledCondition::VerticalGradient {
+                random,
+                true_y,
+                false_y,
             } => {
-                let true_y = self.resolve_anchor(true_at_and_below);
-                let false_y = self.resolve_anchor(false_at_and_above);
-                if cursor.y <= true_y {
+                if cursor.y <= *true_y {
                     return true;
                 }
-                if cursor.y >= false_y {
+                if cursor.y >= *false_y {
                     return false;
                 }
                 let span = (false_y - true_y) as f64;
                 let probability = (false_y - cursor.y) as f64 / span;
-                let mut random = self
-                    .named_random(random_name)
-                    .at(cursor.x, cursor.y, cursor.z);
+                let mut random = random.at(cursor.x, cursor.y, cursor.z);
                 // nextFloat, not nextDouble: vanilla compares a float draw here, and the two
                 // consume the generator differently, so the choice changes every bedrock
                 // position -- not just precision.
                 (random.next_float() as f64) < probability
             }
 
-            SurfaceCondition::YAbove {
-                anchor,
+            CompiledCondition::YAbove {
+                anchor_y,
                 surface_depth_multiplier,
                 add_stone_depth,
             } => {
@@ -458,11 +1185,10 @@ impl<'a> SurfaceSystem<'a> {
                 } else {
                     0
                 };
-                cursor.y + stone
-                    >= self.resolve_anchor(anchor) + column.surface_depth * surface_depth_multiplier
+                cursor.y + stone >= anchor_y + column.surface_depth * surface_depth_multiplier
             }
 
-            SurfaceCondition::Water {
+            CompiledCondition::Water {
                 offset,
                 surface_depth_multiplier,
                 add_stone_depth,
@@ -481,24 +1207,26 @@ impl<'a> SurfaceSystem<'a> {
                         + column.surface_depth * surface_depth_multiplier
             }
 
-            SurfaceCondition::Temperature {} => {
-                let base = self
-                    .biome_temperatures
-                    .get(&cursor.biome)
-                    .copied()
-                    .unwrap_or(0.5);
+            CompiledCondition::Temperature => {
+                let base = biomes.temperatures[cursor.biome];
                 let adjusted = if cursor.y > 80 {
-                    let temp_noise = self.router.noise(&self.temperature_noise_id);
-                    let noise_val = match temp_noise {
-                        Some(noise) => {
-                            noise.get_value(
-                                cursor.x as f64 / 8.0,
-                                0.0,
-                                cursor.z as f64 / 8.0,
-                            ) as f32
-                                * 8.0
+                    let noise_val = match self.temperature_offset.get() {
+                        Some(value) => value,
+                        None => {
+                            let value = match self.temperature_noise {
+                                Some(noise) => {
+                                    noise.get_value(
+                                        cursor.x as f64 / 8.0,
+                                        0.0,
+                                        cursor.z as f64 / 8.0,
+                                    ) as f32
+                                        * 8.0
+                                }
+                                None => 0.0,
+                            };
+                            self.temperature_offset.set(Some(value));
+                            value
                         }
-                        None => 0.0,
                     };
                     base - (noise_val + (cursor.y - 80) as f32) * 0.05 / 40.0
                 } else {
@@ -511,33 +1239,50 @@ impl<'a> SurfaceSystem<'a> {
             // the columns one step away on Z -- vanilla's `Steep` condition, reconstructed.
             // Vanilla clamps the neighbour lookup into this chunk rather than reaching into
             // the next one, so edge columns compare against themselves; that clamp is kept.
-            SurfaceCondition::Steep {} => {
+            CompiledCondition::Steep { memo } => self.memoized(*memo, || {
                 let Some(heightmap) = self.ocean_floor.as_ref() else {
                     return false;
                 };
                 let local_x = (cursor.x & 15) as usize;
                 let local_z = (cursor.z & 15) as usize;
                 let center = heightmap.get(local_x, local_z);
-                let x_below = if local_x > 0 { heightmap.get(local_x - 1, local_z) } else { center };
-                let x_above = if local_x < 15 { heightmap.get(local_x + 1, local_z) } else { center };
-                let z_below = if local_z > 0 { heightmap.get(local_x, local_z - 1) } else { center };
-                let z_above = if local_z < 15 { heightmap.get(local_x, local_z + 1) } else { center };
+                let x_below = if local_x > 0 {
+                    heightmap.get(local_x - 1, local_z)
+                } else {
+                    center
+                };
+                let x_above = if local_x < 15 {
+                    heightmap.get(local_x + 1, local_z)
+                } else {
+                    center
+                };
+                let z_below = if local_z > 0 {
+                    heightmap.get(local_x, local_z - 1)
+                } else {
+                    center
+                };
+                let z_above = if local_z < 15 {
+                    heightmap.get(local_x, local_z + 1)
+                } else {
+                    center
+                };
                 (x_above - x_below).abs() >= 4 || (z_above - z_below).abs() >= 4
-            }
+            }),
 
-            SurfaceCondition::Hole {} => column.surface_depth <= 0,
+            CompiledCondition::Hole => column.surface_depth <= 0,
 
-            SurfaceCondition::AbovePreliminarySurface {} => cursor.y >= column.min_surface_level,
+            CompiledCondition::AbovePreliminarySurface => cursor.y >= column.min_surface_level,
 
-            SurfaceCondition::StoneDepth {
+            CompiledCondition::StoneDepth {
                 offset,
                 add_surface_depth,
                 secondary_depth_range,
-                surface_type,
+                ceiling,
             } => {
-                let depth = match surface_type {
-                    SurfaceType::Floor => cursor.stone_depth_above,
-                    SurfaceType::Ceiling => cursor.stone_depth_below,
+                let depth = if *ceiling {
+                    cursor.stone_depth_below
+                } else {
+                    cursor.stone_depth_above
                 };
                 let surface = if *add_surface_depth {
                     column.surface_depth
@@ -550,7 +1295,7 @@ impl<'a> SurfaceSystem<'a> {
                     // PARITY-CHECK: maps the secondary noise from [-1, 1] onto
                     // [0, secondary_depth_range].
                     map_range(
-                        column.surface_secondary,
+                        self.surface_secondary(column),
                         -1.0,
                         1.0,
                         0.0,
@@ -560,88 +1305,209 @@ impl<'a> SurfaceSystem<'a> {
                 depth <= 1 + offset + surface + secondary
             }
 
-            SurfaceCondition::Not { invert } => !self.eval_condition(invert, cursor, column),
+            CompiledCondition::Not(invert) => !self.eval_condition(invert, cursor, column, biomes),
         }
     }
 
-    fn resolve_anchor(&self, anchor: &VerticalAnchor) -> i32 {
-        match anchor {
-            VerticalAnchor::Absolute { absolute } => *absolute,
-            VerticalAnchor::AboveBottom { above_bottom } => self.min_y + above_bottom,
-            VerticalAnchor::BelowTop { below_top } => self.min_y + self.height - 1 - below_top,
+    /// A column-only condition's answer, computed on first ask within the column.
+    fn memoized(&self, slot: usize, compute: impl FnOnce() -> bool) -> bool {
+        match self.memo[slot].get() {
+            MEMO_TRUE => true,
+            MEMO_FALSE => false,
+            _ => {
+                let value = compute();
+                self.memo[slot].set(if value { MEMO_TRUE } else { MEMO_FALSE });
+                value
+            }
         }
     }
+}
 
-    fn section_of(&self, y: i32) -> Option<usize> {
-        if y < self.min_y || y >= self.min_y + self.height {
-            return None;
+fn sample_noise(noise: Option<&NormalNoise>, x: f64, y: f64, z: f64) -> f64 {
+    match noise {
+        Some(noise) => noise.get_value(x, y, z),
+        // A datapack without the noise the rules ask for: 0.0 keeps the pass running
+        // rather than aborting a chunk, and reads as "no contribution".
+        None => 0.0,
+    }
+}
+
+fn resolve_anchor(anchor: &VerticalAnchor, min_y: i32, height: i32) -> i32 {
+    match anchor {
+        VerticalAnchor::Absolute { absolute } => *absolute,
+        VerticalAnchor::AboveBottom { above_bottom } => min_y + above_bottom,
+        VerticalAnchor::BelowTop { below_top } => min_y + height - 1 - below_top,
+    }
+}
+
+fn compile_rule<'a>(
+    rule: &'a SurfaceRule,
+    router: &'a NoiseRouterEvaluator,
+    min_y: i32,
+    height: i32,
+    compiler: &mut Compiler<'a>,
+) -> CompiledRule<'a> {
+    match rule {
+        SurfaceRule::Sequence { sequence } => CompiledRule::Sequence(
+            sequence
+                .iter()
+                .map(|inner| compile_rule(inner, router, min_y, height, compiler))
+                .collect(),
+        ),
+        SurfaceRule::Condition { if_true, then_run } => CompiledRule::Condition(
+            compile_condition(if_true, router, min_y, height, compiler),
+            Box::new(compile_rule(then_run, router, min_y, height, compiler)),
+        ),
+        SurfaceRule::Block { result_state } => {
+            compiler.results.push(result_state);
+            CompiledRule::Block(compiler.results.len() - 1)
         }
-        Some(((y - self.min_y) / 16) as usize)
+        SurfaceRule::Badlands {} => CompiledRule::Badlands,
     }
+}
 
-    /// What the block at `(local_x, y, local_z)` is, as a three-way tag read off the section's
-    /// precomputed palette classification. This is the allocation-free replacement for
-    /// `get_block` in the column scan: one `u32` array read plus index compares, against a
-    /// `BlockState` clone (heap `BTreeMap`) plus string comparison before.
-    fn classify(
-        &self,
-        chunk: &ChunkData,
-        classes: &[SectionClass],
-        local_x: usize,
-        y: i32,
-        local_z: usize,
-    ) -> Option<BlockKind> {
-        let index = self.section_of(y)?;
-        let section = chunk.sections.get(index)?;
-        let class = classes.get(index)?;
-        let local_y = (y - self.min_y).rem_euclid(16) as usize;
-        let palette_index =
-            section.block_states.indices()[local_index(local_x, local_y, local_z)];
-        Some(class.kind(palette_index))
+fn compile_condition<'a>(
+    condition: &'a SurfaceCondition,
+    router: &'a NoiseRouterEvaluator,
+    min_y: i32,
+    height: i32,
+    compiler: &mut Compiler<'a>,
+) -> CompiledCondition<'a> {
+    let memo_slot = |compiler: &mut Compiler<'a>| {
+        compiler.memo_slots += 1;
+        compiler.memo_slots - 1
+    };
+    match condition {
+        SurfaceCondition::Biome { biome_is } => {
+            compiler.biome_sets.push(biome_is.as_slice());
+            CompiledCondition::Biome(compiler.biome_sets.len() - 1)
+        }
+        SurfaceCondition::NoiseThreshold {
+            noise,
+            min_threshold,
+            max_threshold,
+            is_3d,
+        } => {
+            let noise = router.noise(noise);
+            if *is_3d {
+                CompiledCondition::Noise3d {
+                    noise,
+                    min: *min_threshold,
+                    max: *max_threshold,
+                }
+            } else {
+                CompiledCondition::Noise2d {
+                    noise,
+                    min: *min_threshold,
+                    max: *max_threshold,
+                    memo: memo_slot(compiler),
+                }
+            }
+        }
+        SurfaceCondition::VerticalGradient {
+            random_name,
+            true_at_and_below,
+            false_at_and_above,
+        } => {
+            let known = compiler
+                .named_randoms
+                .iter()
+                .find(|(name, _)| *name == random_name.as_str())
+                .map(|(_, factory)| factory.clone());
+            let random = match known {
+                Some(factory) => factory,
+                None => {
+                    let factory = router
+                        .positional_factory()
+                        .from_hash_of(random_name)
+                        .fork_positional();
+                    compiler
+                        .named_randoms
+                        .push((random_name.as_str(), factory.clone()));
+                    factory
+                }
+            };
+            CompiledCondition::VerticalGradient {
+                random,
+                true_y: resolve_anchor(true_at_and_below, min_y, height),
+                false_y: resolve_anchor(false_at_and_above, min_y, height),
+            }
+        }
+        SurfaceCondition::YAbove {
+            anchor,
+            surface_depth_multiplier,
+            add_stone_depth,
+        } => CompiledCondition::YAbove {
+            anchor_y: resolve_anchor(anchor, min_y, height),
+            surface_depth_multiplier: *surface_depth_multiplier,
+            add_stone_depth: *add_stone_depth,
+        },
+        SurfaceCondition::Water {
+            offset,
+            surface_depth_multiplier,
+            add_stone_depth,
+        } => CompiledCondition::Water {
+            offset: *offset,
+            surface_depth_multiplier: *surface_depth_multiplier,
+            add_stone_depth: *add_stone_depth,
+        },
+        SurfaceCondition::Temperature {} => CompiledCondition::Temperature,
+        SurfaceCondition::Steep {} => CompiledCondition::Steep {
+            memo: memo_slot(compiler),
+        },
+        SurfaceCondition::Hole {} => CompiledCondition::Hole,
+        SurfaceCondition::AbovePreliminarySurface {} => CompiledCondition::AbovePreliminarySurface,
+        SurfaceCondition::StoneDepth {
+            offset,
+            add_surface_depth,
+            secondary_depth_range,
+            surface_type,
+        } => CompiledCondition::StoneDepth {
+            offset: *offset,
+            add_surface_depth: *add_surface_depth,
+            secondary_depth_range: *secondary_depth_range,
+            ceiling: matches!(surface_type, SurfaceType::Ceiling),
+        },
+        SurfaceCondition::Not { invert } => CompiledCondition::Not(Box::new(compile_condition(
+            invert, router, min_y, height, compiler,
+        ))),
     }
+}
 
-    fn set_block(
-        &self,
-        chunk: &mut ChunkData,
-        local_x: usize,
-        y: i32,
-        local_z: usize,
-        state: BlockState,
-    ) {
-        let Some(index) = self.section_of(y) else {
-            return;
-        };
-        let Some(section) = chunk.sections.get_mut(index) else {
-            return;
-        };
-        let local_y = (y - self.min_y).rem_euclid(16) as usize;
-        section
-            .block_states
-            .set(local_index(local_x, local_y, local_z), state);
-    }
+/// What one below-surface band's program does for one chunk biome (see
+/// [`SurfaceSystem::below_shapes`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BandShape {
+    /// The folded program has no ops left: it places nothing, whatever the position.
+    Empty,
+    /// Its first op is this `block`: it places this result without testing anything.
+    Const(usize),
+    /// Evaluated as usual.
+    Eval,
+}
 
-    fn biome_at(
-        &self,
-        chunk: &ChunkData,
-        local_x: usize,
-        y: i32,
-        local_z: usize,
-    ) -> ResourceLocation {
-        let fallback = || ResourceLocation::minecraft("plains");
-        let Some(index) = self.section_of(y) else {
-            return fallback();
-        };
-        let Some(section) = chunk.sections.get(index) else {
-            return fallback();
-        };
-        let local_y = (y - self.min_y).rem_euclid(16) as usize;
-        let quart = ((local_y / 4) * 4 + local_z / 4) * 4 + local_x / 4;
-        section.biomes.get(quart).clone()
+/// Whether `condition` reads the state the column walk carries down a run of ground:
+/// `stone_depth_above`, `stone_depth_below` or `water_height`.
+fn reads_run_state(condition: &CompiledCondition<'_>) -> bool {
+    match condition {
+        CompiledCondition::StoneDepth { .. } | CompiledCondition::Water { .. } => true,
+        CompiledCondition::YAbove {
+            add_stone_depth, ..
+        } => *add_stone_depth,
+        CompiledCondition::Not(inner) => reads_run_state(inner),
+        CompiledCondition::Biome(_)
+        | CompiledCondition::Noise2d { .. }
+        | CompiledCondition::Noise3d { .. }
+        | CompiledCondition::VerticalGradient { .. }
+        | CompiledCondition::Temperature
+        | CompiledCondition::Steep { .. }
+        | CompiledCondition::Hole
+        | CompiledCondition::AbovePreliminarySurface => false,
     }
 }
 
 /// Compares by name without building a `ResourceLocation`: this runs once per *palette entry*
-/// now (a handful per section), rather than once per block position.
+/// (a handful per section), not once per block position.
 fn is_air(state: &BlockState) -> bool {
     state.name.path() == "air" && state.name.namespace() == "minecraft"
 }
@@ -658,38 +1524,49 @@ enum BlockKind {
     Other,
 }
 
-/// A section's palette, pre-classified into [`BlockKind`] per palette index.
+/// A section's palette, pre-classified into [`BlockKind`] per palette index, so the ~98k
+/// "is this air / the default fluid / the default block?" questions a chunk's scan asks are
+/// each a table read.
 ///
-/// The scan asks "is this position air / the default fluid / the default block?" ~98k times per
-/// chunk. Answering that from the `BlockState` itself meant cloning a heap `BTreeMap` and
-/// comparing strings every time. A section's palette holds only a handful of distinct states,
-/// so classifying it once and then indexing this table makes each of those 98k questions a
-/// bounds-checked byte read.
-///
-/// Behaviour is identical by construction: the classification uses the same [`is_air`] helper
-/// and the same `==` on `BlockState` the inline checks used, just evaluated per palette entry
+/// Behaviour is identical to comparing states by construction: the classification uses the
+/// same [`is_air`] helper and the same `==` on `BlockState`, evaluated per palette entry
 /// instead of per position.
 struct SectionClass {
     kinds: Vec<BlockKind>,
+    /// Every palette entry is air, so every position is: the scan can step over the section.
+    all_air: bool,
 }
 
 impl SectionClass {
     fn of(palette: &[BlockState], default_block: &BlockState, default_fluid: &BlockState) -> Self {
-        Self {
-            kinds: palette
-                .iter()
-                .map(|state| {
-                    if is_air(state) {
-                        BlockKind::Air
-                    } else if state == default_fluid {
-                        BlockKind::DefaultFluid
-                    } else if state == default_block {
-                        BlockKind::DefaultBlock
-                    } else {
-                        BlockKind::Other
-                    }
-                })
-                .collect(),
+        let mut class = Self {
+            kinds: Vec::with_capacity(palette.len()),
+            all_air: true,
+        };
+        class.extend(palette, default_block, default_fluid);
+        class
+    }
+
+    /// Classifies the palette entries added since this was built. A palette only ever grows at
+    /// its end, so the entries already classified stay valid.
+    fn extend(
+        &mut self,
+        palette: &[BlockState],
+        default_block: &BlockState,
+        default_fluid: &BlockState,
+    ) {
+        for state in &palette[self.kinds.len().min(palette.len())..] {
+            let kind = if is_air(state) {
+                BlockKind::Air
+            } else if state == default_fluid {
+                BlockKind::DefaultFluid
+            } else if state == default_block {
+                BlockKind::DefaultBlock
+            } else {
+                BlockKind::Other
+            };
+            self.all_air &= kind == BlockKind::Air;
+            self.kinds.push(kind);
         }
     }
 
@@ -834,6 +1711,111 @@ mod tests {
             settings.default_block,
             "the block under the surface must stay stone"
         );
+    }
+
+    fn reference() -> &'static std::path::Path {
+        std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../reference"))
+    }
+
+    /// On the reference overworld, the section-at-a-time pass over the sections below every
+    /// column's preliminary surface gives the same chunk as walking every column down to the
+    /// bottom: the same palette index at every position, and every section's palette in the
+    /// same order. Also checks that the reference pack takes the section-at-a-time pass.
+    #[test]
+    fn bulk_below_surface_sections_match_the_column_walk() {
+        use oxide_datapack::{load_datapack, BiomeSource};
+        if !reference().is_dir() {
+            eprintln!(
+                "skipping: no extracted vanilla export at {}",
+                reference().display()
+            );
+            return;
+        }
+        let datapack = load_datapack(reference()).expect("load reference datapack");
+        let dimension = datapack
+            .dimensions
+            .get(&ResourceLocation::minecraft("overworld"))
+            .expect("overworld dimension");
+        let settings_id = dimension.generator.settings.as_ref().expect("settings id");
+        let settings = datapack
+            .noise_settings
+            .get(settings_id)
+            .expect("settings")
+            .clone();
+        let router = NoiseRouterEvaluator::new(
+            12345,
+            &settings,
+            &datapack.density_functions,
+            &datapack.noise_params,
+        );
+        let tree = match dimension.generator.biome_source.as_ref() {
+            Some(BiomeSource::MultiNoise(source)) => {
+                oxide_biome::BiomeSearchTree::from_source(source).unwrap()
+            }
+            _ => panic!("overworld is multi-noise"),
+        };
+        let temperatures = BiomeTemperatures::new();
+        let mut bulk_chunks = 0;
+        for (cx, cz) in [
+            (0, 0),
+            (7, -3),
+            (-12, 5),
+            (100, 100),
+            (2000, -2000),
+            (-300, 40),
+            (55, 410),
+        ] {
+            let pos = ChunkPos::new(cx, cz);
+            let caches = router.chunk_caches(cx, cz);
+            let mut aquifer = crate::aquifer::for_settings(pos, &settings, &router, &caches);
+            let mut chunk = crate::fill::fill_chunk_with(
+                pos,
+                &settings,
+                &router,
+                Some(&tree),
+                &caches,
+                aquifer.as_mut(),
+            );
+            crate::ore_veins::apply_ore_veins(&mut chunk, pos, &settings, &router, &caches);
+            let mut walked = chunk.clone();
+
+            let mut bulk = SurfaceSystem::new(&settings, &router, &temperatures);
+            assert!(
+                !bulk.below_reads_run_state,
+                "the reference pack's below-surface programs read no run state"
+            );
+            bulk.apply(&mut chunk, pos, &caches);
+
+            let lowest = (0..16)
+                .flat_map(|z| (0..16).map(move |x| (x, z)))
+                .map(|(x, z)| {
+                    bulk.column_state(pos.min_block_x() + x, pos.min_block_z() + z)
+                        .min_surface_level
+                })
+                .min()
+                .unwrap();
+            if lowest > settings.noise.min_y + 15 {
+                bulk_chunks += 1;
+            }
+
+            let mut walk = SurfaceSystem::new(&settings, &router, &temperatures);
+            walk.below_reads_run_state = true;
+            walk.apply(&mut walked, pos, &caches);
+
+            for (i, (a, b)) in chunk.sections.iter().zip(&walked.sections).enumerate() {
+                assert_eq!(
+                    a.block_states.palette(),
+                    b.block_states.palette(),
+                    "chunk ({cx}, {cz}) section {i}: palette"
+                );
+                assert_eq!(
+                    a.block_states.indices(),
+                    b.block_states.indices(),
+                    "chunk ({cx}, {cz}) section {i}: indices"
+                );
+            }
+        }
+        assert!(bulk_chunks > 0, "no chunk took the section-at-a-time pass");
     }
 
     /// Bedrock is a vertical_gradient rule in vanilla, not a special case: below the lower

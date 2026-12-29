@@ -8,23 +8,34 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+/// The carvers a biome configures, shared rather than copied per lookup.
+type CarverList = Arc<[oxide_datapack::ConfiguredCarver]>;
+const CARVER_CACHE_SHARDS: usize = 64;
+/// Bounds the cache at 64 x 4096 positions (a few MB of pointers); a full shard is cleared.
+const CARVER_CACHE_PER_SHARD: usize = 4096;
 
 use anyhow::{anyhow, Context, Result};
 
 use oxide_biome::BiomeSearchTree;
-use oxide_chunkgen::{generate_chunk, BiomeTemperatures, CarverSetup};
+use oxide_chunkgen::{
+    decorated_chunk_with_extras, generate_chunk_in_level, BiomeDecorator, BiomeTemperatures,
+    CarverSetup, ChunkExtras, DecorationCache,
+};
 use oxide_core::HeightmapType;
-use oxide_core::{ChunkPos, ResourceLocation};
-use oxide_datapack::{load_datapack, BiomeSource, NoiseGeneratorSettings};
+use oxide_core::{ChunkData, ChunkPos, ResourceLocation};
+use oxide_datapack::{
+    load_datapack, BiomeSource, DimensionTypeRef, MultiNoiseSource, NoiseGeneratorSettings,
+};
 use oxide_noise::NoiseRouterEvaluator;
 
 /// Distinguishes generators so a cached `ChunkCaches` cannot be reused across worlds.
 static NEXT_GENERATOR_ID: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    /// The last chunk this thread asked `base_height` about, and its caches.
+    /// The last square of columns this thread asked `base_height` about, and its caches.
     static BASE_HEIGHT_CACHES: RefCell<Option<(u64, ChunkPos, oxide_noise::ChunkCaches)>> =
         const { RefCell::new(None) };
     /// Separate slot for `biome_at`. It shares `base_height`'s shape but not its access
@@ -33,11 +44,15 @@ thread_local! {
     /// every query rebuilt a full corner grid. Two slots make both hit.
     static BIOME_CACHES: RefCell<Option<(u64, ChunkPos, oxide_noise::ChunkCaches)>> =
         const { RefCell::new(None) };
+    /// The extras of the last chunk this thread generated, as `chunk_extras` returns them.
+    static LAST_EXTRAS: RefCell<Option<(u64, ChunkPos, String)>> = const { RefCell::new(None) };
 }
 
 pub struct OxideGenerator {
     id: u64,
     settings: NoiseGeneratorSettings,
+    /// Blocks from the bottom of the level to its top; at least what `settings` generates.
+    level_height: i32,
     default_block_name: CString,
     default_fluid_name: CString,
     router: NoiseRouterEvaluator,
@@ -46,7 +61,9 @@ pub struct OxideGenerator {
     /// Carvers per biome id, as the biome's `carvers` list names them. Vanilla picks the
     /// carver set from the biome at each source chunk, so this is kept per biome rather than
     /// flattened into one list.
-    biome_carvers: HashMap<ResourceLocation, Vec<oxide_datapack::ConfiguredCarver>>,
+    biome_carvers: HashMap<ResourceLocation, CarverList>,
+    /// Source chunk -> its biome's carvers; see `terrain`.
+    carver_cache: Box<[Mutex<HashMap<ChunkPos, CarverList>>]>,
     seed: i64,
     /// Interned block-state strings, indexed by the u16 values `generate_chunk` writes. Grows
     /// as generation meets new states and never shrinks, so an index handed to the caller
@@ -56,7 +73,30 @@ pub struct OxideGenerator {
     biome_palette: RwLock<Palette>,
     biome_indices: HashMap<ResourceLocation, u16>,
     default_biome_index: u16,
+    /// Native decoration, or why this datapack cannot support it. Built at open because the
+    /// datapack is not kept; whether it runs is `decorate`.
+    decoration: std::result::Result<Decoration, String>,
+    /// Off until `set_decoration` turns it on: with it off the handle generates exactly the
+    /// terrain it always did, for a server that still decorates on top itself.
+    decorate: AtomicBool,
 }
+
+/// What decorating needs beyond terrain: the feature driver and its memoised intermediates.
+struct Decoration {
+    decorator: BiomeDecorator,
+    cache: DecorationCache,
+}
+
+/// Undecorated chunks kept ready to read, ~1.3 MB each unpacked: finishing a chunk reads the
+/// 5x5 around it, and neighbouring requests share most of that. Small because of its size: 2048
+/// pushed a server process to 19 GB resident. [`PACKED_TERRAIN_BYTES`] is what covers several
+/// players and long frontiers.
+const TERRAIN_CACHE_CHUNKS: usize = 256;
+/// Packed undecorated terrain kept behind that.
+const PACKED_TERRAIN_BYTES: usize = 512 << 20;
+/// Per-chunk decoration write lists kept, some tens of kilobytes each. The fronts of 14 players
+/// overflow 1024, and every chunk was then decorated 2.3 times instead of 1.5.
+const WRITE_CACHE_CHUNKS: usize = 8192;
 
 /// Append-only string interner behind the u16 indices crossing the FFI boundary.
 #[derive(Default)]
@@ -99,6 +139,9 @@ impl Palette {
 
 impl OxideGenerator {
     pub fn open(datapack_path: &Path, dimension_id: &str, seed: i64) -> Result<Self> {
+        crate::huge_pages::start();
+        #[cfg(feature = "live-stats")]
+        crate::live_stats::watch_memory();
         let datapack = load_datapack(datapack_path)
             .with_context(|| format!("loading datapack at {}", datapack_path.display()))?;
 
@@ -132,19 +175,18 @@ impl OxideGenerator {
         // Carvers each biome configures, resolved once. A biome naming a carver the pack does
         // not define is skipped rather than failing the open -- the datapack's own resolution
         // report already flags dangling ids.
-        let biome_carvers: HashMap<ResourceLocation, Vec<oxide_datapack::ConfiguredCarver>> =
-            datapack
-                .biomes
-                .iter()
-                .map(|(id, biome)| {
-                    let carvers = biome
-                        .carvers
-                        .iter()
-                        .filter_map(|carver_id| datapack.configured_carvers.get(carver_id).cloned())
-                        .collect();
-                    (id.clone(), carvers)
-                })
-                .collect();
+        let biome_carvers: HashMap<ResourceLocation, CarverList> = datapack
+            .biomes
+            .iter()
+            .map(|(id, biome)| {
+                let carvers = biome
+                    .carvers
+                    .iter()
+                    .filter_map(|carver_id| datapack.configured_carvers.get(carver_id).cloned())
+                    .collect();
+                (id.clone(), carvers)
+            })
+            .collect();
 
         // Surface rules read each biome's base temperature; the rest of the biome definitions
         // are not needed after this point, which is why only this map is kept.
@@ -172,8 +214,55 @@ impl OxideGenerator {
         let default_fluid_name = CString::new(settings.default_fluid.name.to_string())
             .map_err(|e| anyhow!("default_fluid name contains a NUL byte: {e}"))?;
 
+        // The biome source's possible biomes, in the order its parameter list first names them:
+        // that order is what vanilla's FeatureSorter walks, so it decides every feature's seed.
+        // PARITY-CHECK: confirm against 26.2 that `possibleBiomes()` iterates in this order.
+        let mut possible_biomes: Vec<ResourceLocation> = Vec::new();
+        let entries = match dimension.generator.biome_source.as_ref() {
+            Some(BiomeSource::MultiNoise(MultiNoiseSource::Explicit { biomes })) => biomes.clone(),
+            Some(BiomeSource::MultiNoise(MultiNoiseSource::Preset { preset })) => {
+                oxide_datapack::preset_entries(preset).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+        for entry in entries {
+            if !possible_biomes.contains(&entry.biome) {
+                possible_biomes.push(entry.biome);
+            }
+        }
+        let decoration = if possible_biomes.is_empty() {
+            Err(format!(
+                "dimension {dim_id} has no multi-noise biome source to decorate from"
+            ))
+        } else {
+            BiomeDecorator::new(&datapack, &possible_biomes, seed, settings.sea_level)
+                .map(|decorator| Decoration {
+                    decorator: decorator
+                        .with_generated_range(settings.noise.min_y, settings.noise.height),
+                    cache: DecorationCache::new(
+                        TERRAIN_CACHE_CHUNKS,
+                        WRITE_CACHE_CHUNKS,
+                        PACKED_TERRAIN_BYTES,
+                    ),
+                })
+                .map_err(|e| format!("{e:#}"))
+        };
+
+        // The level can be taller than what its generator fills; the nether is 256 over 128. One
+        // that starts lower is left at the generator's shape, which the server then refuses.
+        let level = match &dimension.dimension_type {
+            DimensionTypeRef::Inline(inline) => Some(&**inline),
+            DimensionTypeRef::Reference(id) => datapack.dimension_types.get(id),
+        };
+        let level_height = level
+            .filter(|level| level.min_y == settings.noise.min_y)
+            .map_or(settings.noise.height, |level| {
+                level.height.max(settings.noise.height)
+            });
+
         Ok(Self {
             id: NEXT_GENERATOR_ID.fetch_add(1, Ordering::Relaxed),
+            level_height,
             settings,
             default_block_name,
             default_fluid_name,
@@ -181,11 +270,14 @@ impl OxideGenerator {
             biome_tree,
             biome_temperatures,
             biome_carvers,
+            carver_cache: (0..CARVER_CACHE_SHARDS).map(|_| Mutex::default()).collect(),
             seed,
             block_palette: RwLock::new(Palette::default()),
             biome_palette: RwLock::new(biome_palette),
             biome_indices,
             default_biome_index,
+            decoration,
+            decorate: AtomicBool::new(false),
         })
     }
 
@@ -210,7 +302,7 @@ impl OxideGenerator {
     }
 
     pub fn height(&self) -> i32 {
-        self.settings.noise.height
+        self.level_height
     }
 
     pub fn sea_level(&self) -> i32 {
@@ -259,6 +351,88 @@ impl OxideGenerator {
     ///
     /// Concurrent calls on one handle stay safe: the generator itself is read-only, and the
     /// palettes are behind an `RwLock` taken only to intern a state not seen before.
+    /// Blends terrain noise away from surfaces instead of computing all of it: faster, and no
+    /// longer exactly vanilla's terrain. See `NoiseRouterEvaluator::set_corner_blending`.
+    pub fn set_fast_terrain(&mut self, on: bool) {
+        self.router.set_corner_blending(on);
+    }
+
+    /// Turns native decoration on or off, returning whether it is now on. Turning it on fails
+    /// when the datapack could not support it (no block facts, no tags, an unknown biome): a
+    /// caller that has switched the server's own decoration off must not get bare terrain.
+    pub fn set_decoration(&self, enabled: bool) -> Result<bool> {
+        if enabled {
+            if let Err(reason) = &self.decoration {
+                return Err(anyhow!("native decoration is unavailable: {reason}"));
+            }
+        }
+        self.decorate.store(enabled, Ordering::Release);
+        Ok(enabled)
+    }
+
+    /// How many times each unported feature type or block rule was skipped so far, as
+    /// `category:detail` -> count. Empty when decoration is unavailable.
+    pub fn decoration_gaps(&self) -> Vec<(String, u64)> {
+        match &self.decoration {
+            Ok(decoration) => decoration
+                .decorator
+                .unsupported()
+                .entries()
+                .map(|(key, count)| (key.to_string(), count))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Replaces the decoration cache with one of the given sizes, dropping what it held. For a
+    /// caller that knows its working set, such as the offline pregen generating in bands; it
+    /// gets no packed terrain behind the cache.
+    pub fn resize_decoration_cache(&mut self, terrain_chunks: usize, write_lists: usize) {
+        if let Ok(decoration) = &mut self.decoration {
+            decoration.cache = DecorationCache::new(terrain_chunks, write_lists, 0);
+        }
+    }
+
+    /// Caches the undecorated terrain at `(chunk_x, chunk_z)` for decoration to read. No-op
+    /// without decoration.
+    pub fn prepare_terrain(&self, chunk_x: i32, chunk_z: i32) {
+        if let Ok(decoration) = &self.decoration {
+            decoration
+                .cache
+                .prepare_terrain(ChunkPos::new(chunk_x, chunk_z), &|at| self.terrain(at));
+        }
+    }
+
+    /// Caches the feature writes of the chunk at `(chunk_x, chunk_z)`, generating any of the
+    /// 3x3 terrain around it not yet cached. No-op without decoration.
+    pub fn prepare_writes(&self, chunk_x: i32, chunk_z: i32) {
+        if let Ok(decoration) = &self.decoration {
+            decoration.cache.prepare_writes(
+                ChunkPos::new(chunk_x, chunk_z),
+                &|at| self.terrain(at),
+                &decoration.decorator,
+                decoration.decorator.facts(),
+            );
+        }
+    }
+
+    /// One chunk as `ChunkData` plus what decoration left besides blocks, for callers in Rust
+    /// that write chunks themselves (the offline pregen) and have no use for the flat arrays.
+    /// Terrain only, status `carvers`, unless decoration is on.
+    pub fn chunk_data(&self, chunk_x: i32, chunk_z: i32) -> (ChunkData, ChunkExtras) {
+        let pos = ChunkPos::new(chunk_x, chunk_z);
+        match &self.decoration {
+            Ok(decoration) if self.decorate.load(Ordering::Acquire) => decorated_chunk_with_extras(
+                pos,
+                &|at| self.terrain(at),
+                &decoration.decorator,
+                decoration.decorator.facts(),
+                &decoration.cache,
+            ),
+            _ => (self.terrain(pos), ChunkExtras::default()),
+        }
+    }
+
     pub fn generate_chunk(
         &self,
         chunk_x: i32,
@@ -266,37 +440,94 @@ impl OxideGenerator {
         out_blocks: &mut [u16],
         out_biomes: &mut [u16],
     ) -> Result<()> {
+        let pos = ChunkPos::new(chunk_x, chunk_z);
+        #[cfg(feature = "live-stats")]
+        let (chunk, extras) = crate::live_stats::measured(|| self.chunk_data(chunk_x, chunk_z));
+        #[cfg(not(feature = "live-stats"))]
+        let (chunk, extras) = self.chunk_data(chunk_x, chunk_z);
+        LAST_EXTRAS.with(|slot| *slot.borrow_mut() = Some((self.id, pos, extras_text(&extras))));
+        self.write_out(&chunk, out_blocks, out_biomes)
+    }
+
+    /// The extras of the last `generate_chunk` on this thread, when it was this handle's chunk
+    /// at `(chunk_x, chunk_z)`: one item per line, absolute coordinates,
+    ///
+    /// ```text
+    /// be <x> <y> <z> <snbt>      block entity
+    /// ft <x> <y> <z> <fluid_id>  scheduled fluid tick
+    /// bt <x> <y> <z> <block_id>  scheduled block tick
+    /// pp <x> <y> <z>             post-processing mark
+    /// ```
+    ///
+    /// Empty when decoration is off. Fails when this thread's last chunk was another.
+    pub fn chunk_extras(&self, chunk_x: i32, chunk_z: i32) -> Result<String> {
+        let pos = ChunkPos::new(chunk_x, chunk_z);
+        LAST_EXTRAS.with(|slot| match &*slot.borrow() {
+            Some((id, at, text)) if *id == self.id && *at == pos => Ok(text.clone()),
+            _ => Err(anyhow!(
+                "no extras for chunk ({chunk_x}, {chunk_z}): it is not the last chunk this \
+                 thread generated with this handle"
+            )),
+        })
+    }
+
+    /// The undecorated chunk at `pos`: noise fill, surface rules and carvers. A pure function
+    /// of position, which decoration relies on.
+    fn terrain(&self, pos: ChunkPos) -> ChunkData {
         // Which carvers reach into this chunk depends on the biome at each source chunk, the
         // same way vanilla's applyCarvers picks them.
-        let carvers_at = |source: ChunkPos| -> Vec<oxide_datapack::ConfiguredCarver> {
-            let Some(tree) = self.biome_tree.as_ref() else {
-                return Vec::new();
-            };
-            let sample = oxide_biome::ClimateSample::sample(
-                &self.router,
-                source.min_block_x(),
-                0,
-                source.min_block_z(),
-            );
-            match tree.nearest(sample) {
-                Some(biome) => self.biome_carvers.get(biome).cloned().unwrap_or_default(),
-                None => Vec::new(),
+        // Each source chunk is asked about by the ~289 chunks within carver range, so its answer
+        // (a climate sample and a biome search) is cached by position.
+        let carvers_at = |source: ChunkPos| -> CarverList {
+            let shard = &self.carver_cache
+                [(source.x as usize ^ (source.z as usize).wrapping_mul(31)) % CARVER_CACHE_SHARDS];
+            if let Some(hit) = shard.lock().unwrap().get(&source) {
+                return hit.clone();
             }
+            let carvers = match self.biome_tree.as_ref() {
+                Some(tree) => {
+                    let sample = oxide_biome::ClimateSample::sample(
+                        &self.router,
+                        source.min_block_x(),
+                        0,
+                        source.min_block_z(),
+                    );
+                    tree.nearest(sample)
+                        .and_then(|biome| self.biome_carvers.get(biome).cloned())
+                        .unwrap_or_else(|| CarverList::from([]))
+                }
+                None => CarverList::from([]),
+            };
+            let mut shard = shard.lock().unwrap();
+            if shard.len() >= CARVER_CACHE_PER_SHARD {
+                shard.clear();
+            }
+            shard.insert(source, carvers.clone());
+            carvers
         };
         let carver_setup = CarverSetup {
             seed: self.seed,
             carvers_at: &carvers_at,
         };
 
-        let chunk = generate_chunk(
-            ChunkPos::new(chunk_x, chunk_z),
+        generate_chunk_in_level(
+            pos,
             &self.settings,
             &self.router,
             self.biome_tree.as_ref(),
             &self.biome_temperatures,
             Some(&carver_setup),
-        );
+            self.level_height,
+        )
+    }
 
+    /// Writes `chunk` as palette indices in the layout `generate_chunk` documents.
+    fn write_out(
+        &self,
+        chunk: &ChunkData,
+        out_blocks: &mut [u16],
+        out_biomes: &mut [u16],
+    ) -> Result<()> {
         out_blocks.fill(0);
         out_biomes.fill(0);
         let height = self.height();
@@ -353,25 +584,21 @@ impl OxideGenerator {
     /// `ChunkGenerator.getBaseHeight` override answers with. Without it CraftBukkit falls back
     /// to the *vanilla* noise generator, so structures get placed at vanilla's heights on top
     /// of this generator's terrain.
-    /// Answers one column, reusing the chunk's density caches across the whole chunk.
-    ///
-    /// Bukkit asks this per column during structure placement -- 256 calls for one chunk -- and
-    /// each `ChunkCaches` costs a full corner-grid evaluation, so building one per call made a
-    /// chunk's worth of queries cost ~26x generating the chunk outright. The memo holds the last
-    /// chunk asked about, per thread: Folia's region threads each walk their own region, so one
-    /// slot per thread turns 256 builds into 1 without any sharing between threads. `ChunkCaches`
-    /// is `!Sync` (its grids are `RefCell`s), which is also why this cannot be a field.
+    /// Reuses the caches of the last small square of columns this thread asked about: callers
+    /// ask in runs of nearby columns, and Folia's threads each walk their own region. The caches
+    /// are `!Sync`, which is also why this cannot be a field.
     pub fn base_height(&self, x: i32, z: i32, ty: HeightmapType) -> i32 {
-        let chunk = ChunkPos::new(x.div_euclid(16), z.div_euclid(16));
+        let width = self.router.column_caches_width();
+        let square = ChunkPos::new(x.div_euclid(width), z.div_euclid(width));
         BASE_HEIGHT_CACHES.with(|slot| {
             let mut slot = slot.borrow_mut();
             // Keyed by generator too: two worlds open at once have different routers, and a
             // cache built from one would silently answer with the other's terrain.
             let reusable = slot
                 .as_ref()
-                .is_some_and(|(id, pos, _)| *id == self.id && *pos == chunk);
+                .is_some_and(|(id, pos, _)| *id == self.id && *pos == square);
             if !reusable {
-                *slot = Some((self.id, chunk, self.router.chunk_caches(chunk.x, chunk.z)));
+                *slot = Some((self.id, square, self.router.column_caches(x, z)));
             }
             let (_, _, caches) = slot.as_ref().expect("just populated");
             oxide_chunkgen::base_height_in(x, z, &self.settings, &self.router, caches, ty)
@@ -430,6 +657,27 @@ impl OxideGenerator {
     }
 }
 
+/// `extras` in the line format [`OxideGenerator::chunk_extras`] documents: block entities, then
+/// fluid ticks, block ticks and post-processing marks, each in the order decoration left them.
+fn extras_text(extras: &ChunkExtras) -> String {
+    use std::fmt::Write;
+    let mut text = String::new();
+    for entity in &extras.block_entities {
+        let p = entity.pos;
+        let _ = writeln!(text, "be {} {} {} {}", p.x, p.y, p.z, entity.snbt);
+    }
+    for (p, fluid) in &extras.fluid_ticks {
+        let _ = writeln!(text, "ft {} {} {} {fluid}", p.x, p.y, p.z);
+    }
+    for (p, block) in &extras.block_ticks {
+        let _ = writeln!(text, "bt {} {} {} {block}", p.x, p.y, p.z);
+    }
+    for p in &extras.post_process {
+        let _ = writeln!(text, "pp {} {} {}", p.x, p.y, p.z);
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,6 +685,111 @@ mod tests {
 
     fn reference() -> &'static Path {
         Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../reference"))
+    }
+
+    /// Decoration is opt-in, changes what a chunk holds once on, and stays a pure function of
+    /// position: a second handle asked for the same chunk first, with nothing cached, agrees.
+    #[test]
+    fn decoration_adds_ores_and_does_not_depend_on_request_order() {
+        if !reference().join("block_facts.tsv").is_file() {
+            eprintln!("skipping: no block facts in {}", reference().display());
+            return;
+        }
+        let generate = |handle: &OxideGenerator, x: i32, z: i32| {
+            let mut blocks = vec![0u16; handle.block_buffer_len()];
+            let mut biomes = vec![0u16; handle.biome_buffer_len()];
+            handle
+                .generate_chunk(x, z, &mut blocks, &mut biomes)
+                .unwrap();
+            let palette = handle.block_palette().read().unwrap();
+            blocks
+                .iter()
+                .map(|&index| {
+                    unsafe { std::ffi::CStr::from_ptr(palette.name_ptr(index as usize)) }
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect::<Vec<String>>()
+        };
+
+        let first = OxideGenerator::open(reference(), "minecraft:overworld", 1234).unwrap();
+        let bare = generate(&first, 3, -2);
+        assert!(
+            bare.iter().all(|name| !name.contains("_ore")),
+            "terrain alone has no ore blobs"
+        );
+        assert!(first.set_decoration(true).unwrap());
+        let neighbour = generate(&first, 4, -2);
+        let decorated = generate(&first, 3, -2);
+        assert!(decorated.iter().any(|name| name.contains("_ore")));
+
+        let second = OxideGenerator::open(reference(), "minecraft:overworld", 1234).unwrap();
+        second.set_decoration(true).unwrap();
+        assert_eq!(generate(&second, 3, -2), decorated);
+        assert_eq!(generate(&second, 4, -2), neighbour);
+    }
+
+    /// `oxide_take_chunk_extras` hands out the last generated chunk's extras in the line
+    /// format, asks for a bigger buffer without writing, is empty with decoration off, and
+    /// refuses a chunk this thread did not generate last.
+    #[test]
+    fn chunk_extras_come_out_through_the_c_export() {
+        if !reference().join("block_facts.tsv").is_file() {
+            eprintln!("skipping: no block facts in {}", reference().display());
+            return;
+        }
+        let handle = OxideGenerator::open(reference(), "minecraft:overworld", 883502277).unwrap();
+        let generate = |x: i32, z: i32| {
+            let mut blocks = vec![0u16; handle.block_buffer_len()];
+            let mut biomes = vec![0u16; handle.biome_buffer_len()];
+            handle
+                .generate_chunk(x, z, &mut blocks, &mut biomes)
+                .unwrap();
+        };
+        let take = |x: i32, z: i32, cap: usize| -> (i64, Vec<u8>) {
+            let mut out = vec![0xAAu8; cap];
+            let needed =
+                unsafe { crate::oxide_take_chunk_extras(&handle, x, z, out.as_mut_ptr(), cap) };
+            (needed, out)
+        };
+
+        generate(0, 0);
+        assert_eq!(take(0, 0, 0).0, 0, "decoration off: nothing");
+
+        handle.set_decoration(true).unwrap();
+        generate(0, 0);
+        let (needed, untouched) = take(0, 0, 4);
+        assert!(needed > 4, "chunk (0, 0) has extras");
+        assert!(
+            untouched.iter().all(|&b| b == 0xAA),
+            "too small: nothing written"
+        );
+        let (again, out) = take(0, 0, needed as usize);
+        assert_eq!(again, needed);
+        let text = std::str::from_utf8(&out).unwrap();
+        assert!(text.ends_with('\n'));
+        for line in text.lines() {
+            let words: Vec<&str> = line.splitn(5, ' ').collect();
+            let coords: Vec<i32> = words[1..4].iter().map(|w| w.parse().unwrap()).collect();
+            assert!(
+                (0..16).contains(&coords[0]) && (0..16).contains(&coords[2]),
+                "{line}"
+            );
+            match words[0] {
+                "be" => assert!(words[4].starts_with("{id:\""), "{line}"),
+                "ft" | "bt" => assert!(words[4].starts_with("minecraft:"), "{line}"),
+                "pp" => assert_eq!(words.len(), 4, "{line}"),
+                other => panic!("unknown kind {other}"),
+            }
+        }
+
+        assert_eq!(take(1, 0, 0).0, -2, "not the last chunk generated here");
+        assert_eq!(
+            unsafe {
+                crate::oxide_take_chunk_extras(std::ptr::null(), 0, 0, std::ptr::null_mut(), 0)
+            },
+            -1
+        );
     }
 
     /// Answering `getBaseHeight` for a chunk's 256 columns must not cost more than generating
@@ -450,7 +803,10 @@ mod tests {
     #[test]
     fn asking_about_a_chunks_columns_costs_less_than_generating_it() {
         if !reference().is_dir() {
-            eprintln!("skipping: no extracted vanilla export at {}", reference().display());
+            eprintln!(
+                "skipping: no extracted vanilla export at {}",
+                reference().display()
+            );
             return;
         }
         let handle = OxideGenerator::open(reference(), "minecraft:overworld", 1234).unwrap();

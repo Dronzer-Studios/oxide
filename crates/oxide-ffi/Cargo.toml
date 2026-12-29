@@ -13,8 +13,14 @@ oxide-datapack.workspace = true
 oxide-noise.workspace = true
 oxide-biome.workspace = true
 oxide-chunkgen.workspace = true
+oxide-light.workspace = true
 pacside = { path = "../pacside" }
 anyhow.workspace = true
 
 [features]
 cull-stats = ["oxide-chunkgen/cull-stats"]
+live-stats = ["deco-stats"]
+deco-stats = ["oxide-chunkgen/deco-stats"]
+
+[dev-dependencies]
+rayon.workspace = true

@@ -1,8 +1,9 @@
 //! `PerlinNoise`: multi-octave combinator over [`ImprovedNoise`], matching vanilla's
 //! `net.minecraft.world.level.levelgen.synth.PerlinNoise`.
 
-use crate::improved_noise::{wrap_coordinate, ImprovedNoise};
+use crate::improved_noise::{wrap_coordinate, HashKind, ImprovedNoise, NOISE_BLOCK};
 use crate::random::WorldRandom;
+use oxide_core::RandomSource;
 
 #[derive(Debug, Clone)]
 pub struct PerlinNoise {
@@ -47,28 +48,18 @@ impl PerlinNoise {
         }
     }
 
-    /// Vanilla's `createLegacyForBlendedNoise`: the pre-1.18 initialisation path, where every
-    /// octave is drawn *sequentially* from one random rather than by name from a positional
-    /// factory. Order matters and is not the array order -- the zero octave (index
-    /// `-first_octave`) is constructed first, then the rest walk downwards from
-    /// `zero_octave_index - 1` to 0. Ported 2026-08-23 from decompiled 26.2 `PerlinNoise`'s
-    /// `useNewInitialization == false` branch.
-    ///
-    /// Vanilla also skips a zero-amplitude octave by burning 262 RNG draws
-    /// (`PerlinNoise.skipOctave`). Every caller here passes a contiguous all-ones amplitude
-    /// list (that is what `IntStream.rangeClosed` produces), so that branch is unreachable and
-    /// is asserted rather than modelled -- implementing it would mean guessing at
-    /// `consumeCount`'s per-flavour draw width without a test to pin it.
-    pub fn create_legacy_for_blended_noise(
+    /// Vanilla's `useNewInitialization == false` branch, behind `createLegacyForBlendedNoise` and
+    /// `createLegacyForLegacyNetherBiome`: every octave is drawn *sequentially* from one random
+    /// rather than by name from a positional factory. Order matters and is not the array order
+    /// -- the zero octave (index `-first_octave`) is constructed first, then the rest walk
+    /// downwards from `zero_octave_index - 1` to 0. An octave with no amplitude, or past the end
+    /// of the amplitudes, still burns the draws it would have made (`skipOctave`).
+    pub fn create_legacy(
         random: &mut WorldRandom,
         first_octave: i32,
         amplitudes: Vec<f64>,
     ) -> Self {
-        debug_assert!(
-            amplitudes.iter().all(|&a| a != 0.0),
-            "zero-amplitude octaves need vanilla's skipOctave draw, which is not modelled"
-        );
-
+        const SKIPPED_OCTAVE_DRAWS: i32 = 262;
         let octaves = amplitudes.len();
         let zero_octave_index = -first_octave;
         let mut noise_levels: Vec<Option<ImprovedNoise>> = vec![None; octaves];
@@ -83,8 +74,10 @@ impl PerlinNoise {
             noise_levels[zero_octave_index as usize] = Some(zero_octave);
         }
         for i in (0..zero_octave_index).rev() {
-            if (i as usize) < octaves {
+            if amplitudes.get(i as usize).is_some_and(|&a| a != 0.0) {
                 noise_levels[i as usize] = Some(ImprovedNoise::new(random));
+            } else {
+                random.consume(SKIPPED_OCTAVE_DRAWS);
             }
         }
 
@@ -105,8 +98,61 @@ impl PerlinNoise {
             .and_then(|level| level.as_ref())
     }
 
+    /// An upper bound on `|get_value(..)|` at any finite position.
+    ///
+    /// Each octave's `ImprovedNoise` sample with no y-smear is at most 2 in magnitude: the
+    /// eight corner dot products use a gradient with two components of +/-1 against offsets in
+    /// `[-1, 1]`, and smoothstep weights in `[0, 1]` make every lerp a convex combination. The
+    /// small factor covers rounding.
+    pub(crate) fn max_abs(&self) -> f64 {
+        let mut bound = 0.0;
+        let mut amp = self.lowest_freq_value_factor;
+        for (i, level) in self.noise_levels.iter().enumerate() {
+            if level.is_some() {
+                bound += self.amplitudes[i].abs() * amp * 2.0;
+            }
+            amp /= 2.0;
+        }
+        bound * 1.001
+    }
+
     pub fn get_value(&self, x: f64, y: f64, z: f64) -> f64 {
         self.get_value_with_scale(x, y, z, 0.0, 0.0)
+    }
+
+    /// [`Self::get_value`] at every `(xs[i], ys[i], zs[i])`, bit-identical per lane: each lane
+    /// accumulates its octaves in the same order with the same expression. Octave-outer, so the
+    /// lanes of one octave are independent work, and consecutive lanes that land in the same
+    /// lattice cell of an octave (a column's low-frequency octaves) reuse its corner hashes.
+    pub fn get_values(&self, xs: &[f64], ys: &[f64], zs: &[f64], out: &mut [f64]) {
+        out.fill(0.0);
+        let mut freq = self.lowest_freq_input_factor;
+        let mut amp = self.lowest_freq_value_factor;
+        for (i, level) in self.noise_levels.iter().enumerate() {
+            if let Some(noise) = level {
+                let amplitude = self.amplitudes[i];
+                let mut memo = noise.cell_hashes(HashKind::Perlin);
+                let mut samples = [0.0f64; NOISE_BLOCK];
+                for start in (0..out.len()).step_by(NOISE_BLOCK) {
+                    let end = (start + NOISE_BLOCK).min(out.len());
+                    noise.noise_block_reusing(
+                        &xs[start..end],
+                        &ys[start..end],
+                        &zs[start..end],
+                        freq,
+                        0.0 * freq,
+                        Some(0.0 * freq),
+                        &mut memo,
+                        &mut samples,
+                    );
+                    for (o, sample) in out[start..end].iter_mut().zip(&samples) {
+                        *o += amplitude * sample * amp;
+                    }
+                }
+            }
+            freq *= 2.0;
+            amp /= 2.0;
+        }
     }
 
     /// Verified 2026-08-22 against decompiled `PerlinNoise.getValue(x, y, z, yScale, yFudge)`:
@@ -141,6 +187,16 @@ impl PerlinNoise {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `skipOctave` must burn exactly what building the octave draws, or every later octave of
+    /// the nether's climate noises comes out different.
+    #[test]
+    fn a_skipped_legacy_octave_burns_an_octaves_draws() {
+        let (mut full, mut gap) = (WorldRandom::new(5, true), WorldRandom::new(5, true));
+        PerlinNoise::create_legacy(&mut full, -7, vec![1.0; 8]);
+        PerlinNoise::create_legacy(&mut gap, -7, vec![1.0, 1.0]);
+        assert_eq!(full.next_long(), gap.next_long());
+    }
 
     /// Captured 2026-08-22 from a standalone Java transcription of the confirmed-correct
     /// algorithm chain run on real OpenJDK 25 — see the session's scratchpad

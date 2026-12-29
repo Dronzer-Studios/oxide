@@ -21,7 +21,22 @@ impl NormalNoise {
     pub fn create(random: &mut WorldRandom, first_octave: i32, amplitudes: Vec<f64>) -> Self {
         let first = PerlinNoise::create(random, first_octave, amplitudes.clone());
         let second = PerlinNoise::create(random, first_octave, amplitudes.clone());
+        Self::from_pair(first, second, &amplitudes)
+    }
 
+    /// Vanilla's `createLegacyNetherBiome`: both halves drawn one after the other from `random`
+    /// the pre-1.18 way. Only the nether's temperature and vegetation noises use it.
+    pub fn create_legacy_nether_biome(
+        random: &mut WorldRandom,
+        first_octave: i32,
+        amplitudes: Vec<f64>,
+    ) -> Self {
+        let first = PerlinNoise::create_legacy(random, first_octave, amplitudes.clone());
+        let second = PerlinNoise::create_legacy(random, first_octave, amplitudes.clone());
+        Self::from_pair(first, second, &amplitudes)
+    }
+
+    fn from_pair(first: PerlinNoise, second: PerlinNoise, amplitudes: &[f64]) -> Self {
         let mut min_octave: Option<i32> = None;
         let mut max_octave: Option<i32> = None;
         for (i, &amplitude) in amplitudes.iter().enumerate() {
@@ -53,13 +68,47 @@ impl NormalNoise {
         }
     }
 
+    /// An upper bound on `|get_value(..)|` at any finite position; see `PerlinNoise::max_abs`.
+    pub(crate) fn max_abs(&self) -> f64 {
+        (self.first.max_abs() + self.second.max_abs()) * self.value_factor.abs() * 1.001
+    }
+
     pub fn get_value(&self, x: f64, y: f64, z: f64) -> f64 {
         let x2 = x * INPUT_FACTOR;
         let y2 = y * INPUT_FACTOR;
         let z2 = z * INPUT_FACTOR;
         (self.first.get_value(x, y, z) + self.second.get_value(x2, y2, z2)) * self.value_factor
     }
+
+    /// [`Self::get_value`] at every `(xs[i], ys[i], zs[i])`, bit-identical per lane. Up to
+    /// [`LANE_CHUNK`] lanes at a time, so the scratch stays on the stack.
+    pub fn get_values(&self, xs: &[f64], ys: &[f64], zs: &[f64], out: &mut [f64]) {
+        for start in (0..out.len()).step_by(LANE_CHUNK) {
+            let end = (start + LANE_CHUNK).min(out.len());
+            let k = end - start;
+            let (xs, ys, zs) = (&xs[start..end], &ys[start..end], &zs[start..end]);
+            let mut x2 = [0.0f64; LANE_CHUNK];
+            let mut y2 = [0.0f64; LANE_CHUNK];
+            let mut z2 = [0.0f64; LANE_CHUNK];
+            for j in 0..k {
+                x2[j] = xs[j] * INPUT_FACTOR;
+                y2[j] = ys[j] * INPUT_FACTOR;
+                z2[j] = zs[j] * INPUT_FACTOR;
+            }
+            let mut second = [0.0f64; LANE_CHUNK];
+            let out = &mut out[start..end];
+            self.first.get_values(xs, ys, zs, out);
+            self.second
+                .get_values(&x2[..k], &y2[..k], &z2[..k], &mut second[..k]);
+            for (o, s) in out.iter_mut().zip(&second[..k]) {
+                *o = (*o + *s) * self.value_factor;
+            }
+        }
+    }
 }
+
+/// Lanes per stack-sized chunk in the lane-batched noise paths: a corner column is 49.
+pub(crate) const LANE_CHUNK: usize = 64;
 
 #[cfg(test)]
 mod tests {

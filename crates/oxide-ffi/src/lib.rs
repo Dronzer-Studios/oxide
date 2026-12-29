@@ -13,6 +13,11 @@
 //! inherits.
 
 mod handle;
+mod huge_pages;
+mod light_ffi;
+#[cfg(feature = "live-stats")]
+mod live_stats;
+pub mod pack;
 mod pacside_ffi;
 
 /// Exposed for the `bench_native` example: lets a pure-Rust harness measure generator
@@ -105,6 +110,57 @@ pub unsafe extern "C" fn oxide_close(handle: *mut OxideGenerator) {
     }));
 }
 
+/// Turns fast terrain on or off: about 13% less terrain time, for 0.2% of blocks differing from
+/// vanilla. Off is the default. Returns 0, or -1 on error (check `oxide_last_error`).
+///
+/// # Safety
+/// `handle` must be a live pointer from `oxide_open` that no other thread is using. Call before
+/// generating chunks: chunks generated on either side of a switch do not match each other.
+#[no_mangle]
+pub unsafe extern "C" fn oxide_set_fast_terrain(handle: *mut OxideGenerator, enabled: i32) -> i32 {
+    if handle.is_null() {
+        set_last_error("oxide_set_fast_terrain: handle must not be null");
+        return -1;
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
+        (*handle).set_fast_terrain(enabled != 0)
+    })) {
+        Ok(()) => 0,
+        Err(_) => {
+            set_last_error("oxide_set_fast_terrain panicked");
+            -1
+        }
+    }
+}
+
+/// Turns native decoration (features: ores, plants, trees as they are ported) on or off.
+/// Returns `1` when decoration is now on, `0` when off, `-1` on error (check
+/// `oxide_last_error`) -- notably when asked to turn it on for a datapack that lacks the
+/// block facts or tags decoration needs. Off is the default, and with it off a caller must
+/// leave the server's own decoration pass on; with it on, off, or both apply.
+///
+/// # Safety
+/// `handle` must be a live pointer from `oxide_open`. Call before generating chunks: chunks
+/// generated on either side of a switch do not match each other.
+#[no_mangle]
+pub unsafe extern "C" fn oxide_set_decoration(handle: *const OxideGenerator, enabled: i32) -> i32 {
+    if handle.is_null() {
+        set_last_error("oxide_set_decoration: handle must not be null");
+        return -1;
+    }
+    match catch_unwind(AssertUnwindSafe(|| (*handle).set_decoration(enabled != 0))) {
+        Ok(Ok(on)) => i32::from(on),
+        Ok(Err(e)) => {
+            set_last_error(format!("{e:#}"));
+            -1
+        }
+        Err(_) => {
+            set_last_error("oxide_set_decoration panicked");
+            -1
+        }
+    }
+}
+
 /// # Safety
 /// `handle` must be a live pointer from `oxide_open`.
 #[no_mangle]
@@ -190,7 +246,7 @@ pub unsafe extern "C" fn oxide_default_fluid_name(handle: *const OxideGenerator)
 /// ore veins, then the surface rules, then the carvers -- vanilla's own order. A caller must
 /// therefore suppress the server's surface and carver passes, or both apply twice.
 ///
-/// Still absent (see this crate's module doc): structures and features.
+/// With `oxide_set_decoration` on, features run too. Still absent: structures.
 ///
 /// Returns the number of blocks written, or a negative value on error (check
 /// `oxide_last_error`): `-1` null/misused handle, `-2` buffer too small or generation failed,
@@ -242,6 +298,118 @@ pub unsafe extern "C" fn oxide_generate_chunk(
         }
         Err(_) => {
             set_last_error("oxide_generate_chunk panicked");
+            -3
+        }
+    }
+}
+
+/// Copies out what native decoration left in chunk `(chunk_x, chunk_z)` besides block states,
+/// for the last `oxide_generate_chunk` of that chunk on the calling thread (the extras are kept
+/// per thread, one chunk at a time; call this right after generating, on the same thread).
+///
+/// The text is UTF-8, one item per line (`\n`-terminated), absolute block coordinates:
+///
+/// - `be <x> <y> <z> <snbt>`: a block entity as vanilla saves it (`id`, `x`, `y`, `z`, data).
+///   A block-entity block with no data from its feature is `{id:"DUMMY",x:..,y:..,z:..}`, the
+///   placeholder `WorldGenRegion.setBlock` stores in a proto chunk.
+/// - `ft <x> <y> <z> <fluid_id>`: a scheduled fluid tick (`minecraft:water`, `minecraft:lava`,
+///   `minecraft:flowing_water`, ..).
+/// - `bt <x> <y> <z> <block_id>`: a scheduled block tick.
+/// - `pp <x> <y> <z>`: a position marked for post-processing.
+///
+/// Returns the number of bytes the text needs. When that is `<= cap` the text has been written
+/// to `out` (not NUL-terminated); when it is `> cap` nothing is written and the caller retries
+/// with a buffer of at least that size. `0` (empty) when decoration is off. Negative on error
+/// (check `oxide_last_error`): `-1` null handle (or null `out` with `cap > 0`), `-2` this
+/// thread's last generated chunk is not that chunk of this handle, `-3` panic.
+///
+/// # Safety
+/// `handle` must be a live pointer from `oxide_open`. `out` must be valid for `cap` writable
+/// bytes (it may be null when `cap` is 0).
+#[no_mangle]
+pub unsafe extern "C" fn oxide_take_chunk_extras(
+    handle: *const OxideGenerator,
+    chunk_x: i32,
+    chunk_z: i32,
+    out: *mut u8,
+    cap: usize,
+) -> i64 {
+    if handle.is_null() || (out.is_null() && cap > 0) {
+        set_last_error("oxide_take_chunk_extras: handle (and out when cap > 0) must not be null");
+        return -1;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let text = (*handle)
+            .chunk_extras(chunk_x, chunk_z)
+            .map_err(|e| format!("{e:#}"))?;
+        let bytes = text.as_bytes();
+        if bytes.len() <= cap && !bytes.is_empty() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
+        }
+        Ok::<usize, String>(bytes.len())
+    }));
+    match result {
+        Ok(Ok(needed)) => needed as i64,
+        Ok(Err(msg)) => {
+            set_last_error(msg);
+            -2
+        }
+        Err(_) => {
+            set_last_error("oxide_take_chunk_extras panicked");
+            -3
+        }
+    }
+}
+
+/// Packs a block buffer filled by `oxide_generate_chunk` into per-section palettes and
+/// vanilla `SimpleBitStorage` longs (see [`pack`]), so the server installs whole sections.
+///
+/// For section `s` (`blocks_len / 4096` of them): `out_counts[s]` is its palette size, `0` when
+/// it has more than 256 distinct states (write that section from `blocks` instead);
+/// `out_palettes[s * 256..]` holds that many block-palette indices; `out_packed[s * 512..]`
+/// holds the packed entries, as many longs as the palette size implies (none for one entry).
+///
+/// Returns the number of sections, or `-1` on a null pointer / bad length, `-3` on panic.
+///
+/// # Safety
+/// `blocks` must be valid for `blocks_len` `u16`s; with `n = blocks_len / 4096`, `out_counts`
+/// for `n` writable `u16`s, `out_palettes` for `n * 256`, `out_packed` for `n * 512` `u64`s.
+#[no_mangle]
+pub unsafe extern "C" fn oxide_pack_sections(
+    blocks: *const u16,
+    blocks_len: usize,
+    out_counts: *mut u16,
+    out_palettes: *mut u16,
+    out_packed: *mut u64,
+) -> i64 {
+    use pack::{MAX_LOCAL_PALETTE, MAX_PACKED_LONGS, SECTION_BLOCKS};
+    if blocks.is_null()
+        || out_counts.is_null()
+        || out_palettes.is_null()
+        || out_packed.is_null()
+        || !blocks_len.is_multiple_of(SECTION_BLOCKS)
+    {
+        set_last_error("oxide_pack_sections: null pointer or blocks_len not a multiple of 4096");
+        return -1;
+    }
+    let sections = blocks_len / SECTION_BLOCKS;
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let blocks = std::slice::from_raw_parts(blocks, blocks_len);
+        let counts = std::slice::from_raw_parts_mut(out_counts, sections);
+        let palettes = std::slice::from_raw_parts_mut(out_palettes, sections * MAX_LOCAL_PALETTE);
+        let packed = std::slice::from_raw_parts_mut(out_packed, sections * MAX_PACKED_LONGS);
+        for s in 0..sections {
+            counts[s] = pack::pack_section(
+                &blocks[s * SECTION_BLOCKS..(s + 1) * SECTION_BLOCKS],
+                &mut palettes[s * MAX_LOCAL_PALETTE..(s + 1) * MAX_LOCAL_PALETTE],
+                &mut packed[s * MAX_PACKED_LONGS..(s + 1) * MAX_PACKED_LONGS],
+            ) as u16;
+        }
+    }));
+    match result {
+        Ok(()) => sections as i64,
+        Err(_) => {
+            set_last_error("oxide_pack_sections panicked");
             -3
         }
     }

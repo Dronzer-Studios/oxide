@@ -51,12 +51,18 @@ public final class OxideNative implements AutoCloseable {
     private final MethodHandle hDefaultBlockName;
     private final MethodHandle hDefaultFluidName;
     private final MethodHandle hGenerateChunk;
+    private final MethodHandle hPackSections;
+    private final MethodHandle hTakeChunkExtras;
     private final MethodHandle hBlockPaletteLen;
     private final MethodHandle hBlockPaletteName;
     private final MethodHandle hBiomePaletteLen;
     private final MethodHandle hBiomePaletteName;
     private final MethodHandle hBiomeAt;
     private final MethodHandle hBaseHeight;
+    private final MethodHandle hSetDecoration;
+    private final MethodHandle hSetFastTerrain;
+    private final MethodHandle hLightTable;
+    private final MethodHandle hLightChunk;
     private final MethodHandle hLastError;
 
     public OxideNative(Path libraryPath) {
@@ -80,6 +86,12 @@ public final class OxideNative implements AutoCloseable {
                 ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
                 ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
                 ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+        this.hPackSections = downcall(lookup, "oxide_pack_sections", FunctionDescriptor.of(
+                ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        this.hTakeChunkExtras = downcall(lookup, "oxide_take_chunk_extras", FunctionDescriptor.of(
+                ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
         this.hBlockPaletteLen = downcall(lookup, "oxide_block_palette_len",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
         this.hBlockPaletteName = downcall(lookup, "oxide_block_palette_name", FunctionDescriptor.of(
@@ -94,6 +106,17 @@ public final class OxideNative implements AutoCloseable {
         this.hBaseHeight = downcall(lookup, "oxide_base_height", FunctionDescriptor.of(
                 ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
                 ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+        this.hSetDecoration = downcall(lookup, "oxide_set_decoration", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        this.hSetFastTerrain = downcall(lookup, "oxide_set_fast_terrain", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        this.hLightTable = downcall(lookup, "oxide_light_table", FunctionDescriptor.of(
+                ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+        this.hLightChunk = downcall(lookup, "oxide_light_chunk", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
         this.hLastError = downcall(lookup, "oxide_last_error", FunctionDescriptor.of(ValueLayout.ADDRESS));
     }
 
@@ -102,6 +125,41 @@ public final class OxideNative implements AutoCloseable {
                 .orElseThrow(() -> new IllegalStateException("native symbol not found: " + name
                         + " -- is the oxide-ffi library the one built from this repo's current source?"));
         return LINKER.downcallHandle(symbol, descriptor);
+    }
+
+    /** What every block state does to light, ready to light chunks with. Safe on any thread. */
+    public final class Lights {
+        private final MemorySegment table;
+
+        private Lights(MemorySegment table) {
+            this.table = table;
+        }
+
+        /** See {@code oxide_light_chunk} for the buffers. False when the caller has to do it. */
+        public boolean light(int kind, int sections, int air, MemorySegment blocks, MemorySegment states,
+                             long statesLength, MemorySegment words, long wordsLength,
+                             MemorySegment light, MemorySegment nibbles) {
+            try {
+                return (int) hLightChunk.invokeExact(table, kind, sections, air, blocks, states,
+                        statesLength, words, wordsLength, light, nibbles) == 1;
+            } catch (Throwable t) {
+                throw new RuntimeException("oxide_light_chunk threw across the FFI boundary", t);
+            }
+        }
+    }
+
+    /** Describes the block states to the light engine; see {@code oxide_light_table}. */
+    public Lights lights(MemorySegment states, long stateCount, MemorySegment masks, long maskCount) {
+        MemorySegment table;
+        try {
+            table = (MemorySegment) hLightTable.invokeExact(states, stateCount, masks, maskCount);
+        } catch (Throwable t) {
+            throw new RuntimeException("oxide_light_table threw across the FFI boundary", t);
+        }
+        if (table.equals(MemorySegment.NULL)) {
+            throw new IllegalArgumentException("oxide_light_table refused the block states");
+        }
+        return new Lights(table);
     }
 
     /** One open generator handle. Not thread-safe by itself — see {@link #generateChunk}. */
@@ -165,6 +223,56 @@ public final class OxideNative implements AutoCloseable {
             }
         }
 
+        /**
+         * Packs a block buffer from {@link #generateChunk} into per-section palettes and
+         * vanilla bit-storage longs; see {@code oxide_pack_sections} for the layout. Returns the
+         * section count.
+         */
+        public int packSections(MemorySegment blocks, MemorySegment outCounts,
+                                MemorySegment outPalettes, MemorySegment outPacked) {
+            long sections;
+            try {
+                sections = (long) hPackSections.invokeExact(blocks, blocks.byteSize() / 2,
+                        outCounts, outPalettes, outPacked);
+            } catch (Throwable t) {
+                throw new RuntimeException("oxide_pack_sections threw across the FFI boundary", t);
+            }
+            if (sections < 0) {
+                throw new IllegalStateException(
+                        "oxide_pack_sections failed (code " + sections + "): " + lastError());
+            }
+            return (int) sections;
+        }
+
+        /**
+         * What native decoration left in this chunk besides blocks -- block entities, scheduled
+         * ticks, post-processing marks -- as {@code oxide_take_chunk_extras} lines. Must be called
+         * on the thread that just generated the chunk. Empty with decoration off.
+         */
+        public String takeChunkExtras(int chunkX, int chunkZ) {
+            long cap = 4096;
+            while (true) {
+                try (Arena scratch = Arena.ofConfined()) {
+                    MemorySegment out = scratch.allocate(cap);
+                    long needed;
+                    try {
+                        needed = (long) hTakeChunkExtras.invokeExact(ptr, chunkX, chunkZ, out, cap);
+                    } catch (Throwable t) {
+                        throw new RuntimeException("oxide_take_chunk_extras threw across the FFI boundary", t);
+                    }
+                    if (needed < 0) {
+                        throw new IllegalStateException(
+                                "oxide_take_chunk_extras failed (code " + needed + "): " + lastError());
+                    }
+                    if (needed <= cap) {
+                        return new String(out.asSlice(0, needed).toArray(ValueLayout.JAVA_BYTE),
+                                java.nio.charset.StandardCharsets.UTF_8);
+                    }
+                    cap = needed;
+                }
+            }
+        }
+
         /** Number of block-state strings interned so far. Grows as generation meets new states. */
         public int blockPaletteSize() {
             return invokeInt(hBlockPaletteLen, ptr);
@@ -209,6 +317,40 @@ public final class OxideNative implements AutoCloseable {
                 return (int) hBaseHeight.invokeExact(ptr, x, z, heightMapOrdinal);
             } catch (Throwable t) {
                 throw new RuntimeException("oxide_base_height threw across the FFI boundary", t);
+            }
+        }
+
+        /**
+         * Turns native decoration (features: ores, trees, plants) on or off for this handle.
+         * Must be called before the first chunk is generated. Throws when asked to turn it on
+         * and the datapack lacks what decoration needs -- silently generating a world with no
+         * decoration at all would be worse than refusing to start.
+         */
+        public void setDecoration(boolean enabled) {
+            int result;
+            try {
+                result = (int) hSetDecoration.invokeExact(ptr, enabled ? 1 : 0);
+            } catch (Throwable t) {
+                throw new RuntimeException("oxide_set_decoration threw across the FFI boundary", t);
+            }
+            if (result < 0) {
+                throw new IllegalStateException("oxide_set_decoration failed: " + lastError());
+            }
+        }
+
+        /**
+         * Trades an exact copy of vanilla's terrain (0.2% of blocks change) for speed. Must be
+         * called before the first chunk is generated.
+         */
+        public void setFastTerrain(boolean enabled) {
+            int result;
+            try {
+                result = (int) hSetFastTerrain.invokeExact(ptr, enabled ? 1 : 0);
+            } catch (Throwable t) {
+                throw new RuntimeException("oxide_set_fast_terrain threw across the FFI boundary", t);
+            }
+            if (result < 0) {
+                throw new IllegalStateException("oxide_set_fast_terrain failed: " + lastError());
             }
         }
 

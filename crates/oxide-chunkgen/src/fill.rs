@@ -18,6 +18,17 @@ use oxide_noise::{NoiseRouterEvaluator, RouterSlot};
 
 use crate::biome_grid::fill_biomes;
 
+/// Slack applied to a cell's corner bounds before a skip trusts them.
+///
+/// The bounds are the min and max of a cell's eight corners pushed through interval
+/// arithmetic, while the value at a block is a trilinear blend of those corners and then the
+/// same ops in floating point. In exact arithmetic a blend never leaves its corners' range; in
+/// floating point the rounding of the blend and of each op can land a few ulp outside it. A
+/// skip that compares against the threshold with no slack would then rest on that never
+/// happening at a value on the edge. Terrain values are O(1), so 1e-9 is far above any
+/// rounding these few ops can accumulate and far below anything that changes which cells skip.
+pub(crate) const CELL_BOUND_MARGIN: f64 = 1e-9;
+
 /// `(y*16+z)*16+x` — vanilla's flattened section block-array order. Matches the convention
 /// already used by `oxide-pregen`'s `local_index` (see its own `// PARITY-CHECK`); kept
 /// consistent across both crates deliberately rather than each picking its own.
@@ -104,133 +115,308 @@ pub fn fill_chunk_culling(
     let cell_width = caches.cell_width();
     let cell_height = caches.cell_height();
 
+    // "Is this whole cell provably non-solid?", resolved once per cell for the chunk rather
+    // than once per row of blocks crossing it: the interval walk behind `cell_bounds`
+    // allocates, and asking per (y, z) row called it ~24k times a chunk for 768 cells.
+    //
+    // Only the "all air" direction is claimed. `final_density` is
+    // `min(squeeze(interpolated(..)), noodle_caves)` in a real overworld router: the `min`
+    // means an unbounded cave term can pull any position down, so a positive lower bound on
+    // the interpolated part would NOT prove the cell is solid. An upper bound of <= 0 is safe
+    // in spite of the `min`, because `min` only ever lowers the value further. The bound must
+    // clear zero by [`CELL_BOUND_MARGIN`].
+    let cells_xz = (16 / cell_width).max(1) as usize;
+    let cells_y = (height / cell_height).max(0) as usize;
+    let mut air_cells = vec![false; cells_xz * cells_xz * cells_y];
+    if cull {
+        for cell_y in 0..cells_y {
+            for cell_z in 0..cells_xz {
+                for cell_x in 0..cells_xz {
+                    #[cfg(feature = "cull-stats")]
+                    crate::CULL_CONSIDERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let bounds = router.cell_bounds(
+                        caches,
+                        RouterSlot::FinalDensity,
+                        cell_x as i32,
+                        cell_y as i32,
+                        cell_z as i32,
+                    );
+                    #[cfg(feature = "cull-stats")]
+                    if let Some((_, hi)) = bounds {
+                        crate::CULL_BOUNDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if hi <= 0.0 {
+                            crate::CULL_HI_NEG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    air_cells[(cell_y * cells_xz + cell_z) * cells_xz + cell_x] =
+                        bounds.is_some_and(|(_, hi)| hi <= -CELL_BOUND_MARGIN);
+                }
+            }
+        }
+    }
+    // The row of `air_cells` a block row `(cell_y, cell_z)` reads, or `None` when no cell of
+    // that row is in the grid. Rows are `cells_xz` long and start at a multiple of it, so a
+    // row is either wholly inside `air_cells` or wholly outside it, and `row[cell_x]` for
+    // `cell_x < cells_xz` is exactly the per-block lookup this replaces.
+    let air_row = |cell_y: i32, cell_z: usize| -> Option<&[bool]> {
+        if cell_y < 0 || cell_z >= cells_xz {
+            return None;
+        }
+        let start = (cell_y as usize * cells_xz + cell_z) * cells_xz;
+        air_cells.get(start..start + cells_xz)
+    };
+
+    // Per-column cell coordinates, resolved once instead of a `div_euclid` per block: the cell
+    // a local x/z falls in, and its offset inside that cell.
+    let cell_of: [usize; 16] =
+        std::array::from_fn(|local| (local as i32).div_euclid(cell_width) as usize);
+    let in_cell: [usize; 16] = std::array::from_fn(|local| {
+        let cell = cell_of[local];
+        local.wrapping_sub(cell.wrapping_mul(cell_width as usize))
+    });
+
+    // The three states the fill can place besides air. Each is interned into a section's
+    // palette on first use (so palettes hold exactly what the section contains, in the order
+    // it was first written) and written by index after that -- no `BlockState` is built,
+    // hashed or dropped per block.
+    let lava = BlockState::new(ResourceLocation::minecraft("lava"));
+    let placeable: [&BlockState; 3] = [&settings.default_block, &settings.default_fluid, &lava];
+    // A fluid that *is* air needs no write: air is every section's palette default.
+    let skip: [bool; 3] = [false, settings.default_fluid == air, false];
+
+    // Densities come a whole cell at a time through `sample_cell`, into a buffer holding one
+    // horizontal layer of cells. A cell is evaluated the first time a block in it needs a
+    // density, so cells the shortcut below skips are never evaluated, and the visit/write
+    // order (and every `compute_kind` call) is exactly the per-block loop's. `cell_state` per
+    // cell of the loaded layer: 0 not yet asked, 1 in `cell_values`, 2 `sample_cell` declined
+    // (that cell's blocks go through `sample_in_chunk`).
+    let cell_len = router.cell_len(caches);
+    let cell_w = cell_width as usize;
+    let mut cell_values = vec![0.0f64; cells_xz * cells_xz * cell_len];
+    let mut cell_state = vec![0u8; cells_xz * cells_xz];
+    let mut loaded_cell_y = i32::MIN;
+    // Whether a row of 16 blocks is exactly `cells_xz` whole cells, which the cell-run path
+    // in the loop below relies on (and `sample_cell` declines every cell otherwise anyway).
+    let cells_tile_row =
+        cells_xz * cell_w == 16 && cell_len == cell_w * cell_w * cell_height as usize;
+
+    let sea_level = settings.sea_level;
+    // `kind`'s palette index in `section`, interned on the section's first write of it -- the
+    // same place the per-block `set` would have added it, so palette order is first-write order.
+    let intern = |section: &mut ChunkSection, palette_index: &mut [Option<u32>; 3], kind: usize| {
+        match palette_index[kind] {
+            Some(index) => index,
+            None => {
+                let index = section
+                    .block_states
+                    .index_of_or_insert(placeable[kind].clone());
+                palette_index[kind] = Some(index);
+                index
+            }
+        }
+    };
+
     for i in 0..section_count {
         let section_y = min_y / 16 + i as i32;
         let mut section = ChunkSection::new(section_y as i8, air.clone(), default_biome.clone());
         let section_min_y = section_y * 16;
-        let mut default_block_index: Option<u32> = None;
+        let mut palette_index: [Option<u32>; 3] = [None; 3];
 
         for local_y in 0..16i32 {
             let y = section_min_y + local_y;
-            // Which cell this row of blocks sits in, and what the density is known to do
-            // across it. `None` = no shortcut available, evaluate exactly.
             let cell_y = (y - min_y).div_euclid(cell_height);
+            // Per row, because a cell spans several y and the answer changes with it.
+            //
+            // With aquifers off: above sea level a non-solid position is air.
+            // With aquifers on: above `skip_sampling_above_y` the aquifer answers from its
+            // global fluid alone -- no grid sampling and no mutation of its memo state -- so
+            // the result is predictable here and skipping the call cannot change what any
+            // later call returns.
+            let air_if_not_solid = match aquifer.as_deref() {
+                None => y >= settings.sea_level,
+                Some(aq) => aq.air_above_skip(y),
+            };
+            let row_in_cells = cell_y >= 0 && (cell_y as usize) < cells_y;
+            if row_in_cells && cell_y != loaded_cell_y {
+                cell_state.fill(0);
+                loaded_cell_y = cell_y;
+            }
+            // Only meaningful (and only read) when `row_in_cells`.
+            let cell_local_y = if row_in_cells {
+                ((y - min_y) - cell_y * cell_height) as usize
+            } else {
+                0
+            };
             for local_z in 0..16usize {
                 let block_z = pos.min_block_z() + local_z as i32;
-                let cell_z = (local_z as i32).div_euclid(cell_width);
-                // Bounds are a property of the CELL, so they are resolved once per cell here
-                // rather than once per block. Computing them per position cost a 5-op interval
-                // walk 98k times a chunk and ate the entire saving.
-                let mut cached_cell_x = i32::MIN;
-                let mut cached_all_air = false;
-                for local_x in 0..16usize {
-                    let block_x = pos.min_block_x() + local_x as i32;
-                    let cell_x = (local_x as i32).div_euclid(cell_width);
+                let cell_z = cell_of[local_z];
+                let lane_row = (cell_local_y * cell_w + in_cell[local_z]) * cell_w;
+                // Only consulted for the uniform-cell shortcut, so only when it can apply.
+                let air_row = if air_if_not_solid {
+                    air_row(cell_y, cell_z)
+                } else {
+                    None
+                };
+                let row_cells = row_in_cells && cell_z < cells_xz;
+                let row_index = local_index(0, local_y as usize, local_z);
 
-                    // Uniform-cell shortcut, taken before any density evaluation.
-                    //
-                    // Only the "all air" direction is claimed. `final_density` is
-                    // `min(squeeze(interpolated(..)), noodle_caves)` in a real overworld router:
-                    // the `min` means an unbounded cave term can pull any position down, so a
-                    // positive lower bound on the interpolated part would NOT prove the cell is
-                    // solid. An upper bound of <= 0 is safe in spite of the `min`, because `min`
-                    // only ever lowers the value further.
-                    #[cfg(feature = "cull-stats")]
-                    {
-                        crate::CULL_CONSIDERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if cull {
-                            if let Some((_, hi)) = router.cell_bounds(
-                                caches, RouterSlot::FinalDensity, cell_x, cell_y, cell_z) {
-                                crate::CULL_BOUNDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if hi <= 0.0 {
-                                    crate::CULL_HI_NEG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Cell-run path: the row is walked one cell at a time, `cell_w` blocks per
+                // cell, in the same x order as the per-block loop below. Every block gets the
+                // same density, the same classification and the same write (or skip) in the
+                // same order, so palettes and every `compute_kind` call are unchanged; only
+                // the per-block bookkeeping is hoisted to once per cell. Needs the cells to
+                // tile the row exactly.
+                if row_cells && cells_tile_row {
+                    for cell_x in 0..cells_xz {
+                        if let Some(row) = air_row {
+                            if row[cell_x] {
+                                continue;
+                            }
+                        }
+                        let cell_index = cell_z * cells_xz + cell_x;
+                        if cell_state[cell_index] == 0 {
+                            let values = &mut cell_values
+                                [cell_index * cell_len..(cell_index + 1) * cell_len];
+                            cell_state[cell_index] = if router.sample_cell(
+                                caches,
+                                RouterSlot::FinalDensity,
+                                cell_x as i32,
+                                cell_y,
+                                cell_z as i32,
+                                values,
+                            ) {
+                                1
+                            } else {
+                                2
+                            };
+                        }
+                        let first_x = cell_x * cell_w;
+                        if cell_state[cell_index] == 1 {
+                            let start = cell_index * cell_len + lane_row;
+                            let run = &cell_values[start..start + cell_w];
+                            // A run that is solid throughout is `DEFAULT` at every block on
+                            // both arms below (`density > 0` answers before the aquifer is
+                            // asked), so it is written without classifying each block. The
+                            // first of these writes interns `DEFAULT` exactly where the
+                            // per-block loop's first solid block would have.
+                            if run.iter().all(|&density| density > 0.0) {
+                                let index = intern(&mut section, &mut palette_index, DEFAULT);
+                                for lx in 0..cell_w {
+                                    section
+                                        .block_states
+                                        .set_index(row_index + first_x + lx, index);
+                                }
+                                continue;
+                            }
+                            for (lx, &density) in run.iter().enumerate() {
+                                let local_x = first_x + lx;
+                                let block_x = pos.min_block_x() + local_x as i32;
+                                if let Some(kind) = classify(
+                                    aquifer.as_deref_mut(),
+                                    sea_level,
+                                    block_x,
+                                    y,
+                                    block_z,
+                                    density,
+                                ) {
+                                    if !skip[kind] {
+                                        let index = intern(&mut section, &mut palette_index, kind);
+                                        section.block_states.set_index(row_index + local_x, index);
+                                    }
+                                }
+                            }
+                        } else {
+                            for local_x in first_x..first_x + cell_w {
+                                let block_x = pos.min_block_x() + local_x as i32;
+                                let density = router.sample_in_chunk(
+                                    caches,
+                                    RouterSlot::FinalDensity,
+                                    block_x,
+                                    y,
+                                    block_z,
+                                );
+                                if let Some(kind) = classify(
+                                    aquifer.as_deref_mut(),
+                                    sea_level,
+                                    block_x,
+                                    y,
+                                    block_z,
+                                    density,
+                                ) {
+                                    if !skip[kind] {
+                                        let index = intern(&mut section, &mut palette_index, kind);
+                                        section.block_states.set_index(row_index + local_x, index);
+                                    }
                                 }
                             }
                         }
                     }
-                    if cell_x != cached_cell_x {
-                        cached_cell_x = cell_x;
-                        cached_all_air = cull
-                            && router
-                                .cell_bounds(
-                                    caches,
-                                    RouterSlot::FinalDensity,
-                                    cell_x,
-                                    cell_y,
-                                    cell_z,
-                                )
-                                .is_some_and(|(_, hi)| hi <= 0.0);
-                    }
-                    // Per block, because a cell spans several y and the answer changes with it.
-                    //
-                    // With aquifers off: above sea level a non-solid position is air.
-                    // With aquifers on: above `skip_sampling_above_y` the aquifer answers from
-                    // its global fluid alone -- no grid sampling and no mutation of its memo
-                    // state -- so the result is predictable here and skipping the call cannot
-                    // change what any later call returns.
-                    let all_air = cached_all_air
-                        && match aquifer.as_deref() {
-                            None => y > settings.sea_level,
-                            Some(aq) => aq.air_above_skip(y),
-                        };
+                    continue;
+                }
 
-                    let block = if all_air {
-                        // Above sea level with aquifers off, a non-solid position is air, which
-                        // is already the section's palette default -- nothing to write.
-                        continue;
-                    } else {
-                        {
-                            let density = router.sample_in_chunk(
+                for local_x in 0..16usize {
+                    let block_x = pos.min_block_x() + local_x as i32;
+                    let cell_x = cell_of[local_x];
+
+                    // Uniform-cell shortcut, taken before any density evaluation: air is
+                    // already the section's palette default, so there is nothing to write.
+                    if let Some(row) = air_row {
+                        if cell_x < cells_xz && row[cell_x] {
+                            continue;
+                        }
+                    }
+
+                    let in_cells = row_cells && cell_x < cells_xz;
+                    let cell_index = cell_z * cells_xz + cell_x;
+                    let density = if in_cells {
+                        if cell_state[cell_index] == 0 {
+                            let values = &mut cell_values
+                                [cell_index * cell_len..(cell_index + 1) * cell_len];
+                            cell_state[cell_index] = if router.sample_cell(
+                                caches,
+                                RouterSlot::FinalDensity,
+                                cell_x as i32,
+                                cell_y,
+                                cell_z as i32,
+                                values,
+                            ) {
+                                1
+                            } else {
+                                2
+                            };
+                        }
+                        if cell_state[cell_index] == 1 {
+                            cell_values[cell_index * cell_len + lane_row + in_cell[local_x]]
+                        } else {
+                            router.sample_in_chunk(
                                 caches,
                                 RouterSlot::FinalDensity,
                                 block_x,
                                 y,
                                 block_z,
-                            );
-                            // The aquifer decides what a non-solid position holds -- air, water
-                            // or lava, at a level that varies per underground body. `None` means
-                            // solid, so the default block goes in. Vanilla runs exactly this as
-                            // the first filler in its noise fill.
-                            match aquifer.as_deref_mut() {
-                                Some(aquifer) => {
-                                    match aquifer.compute_substance(block_x, y, block_z, density) {
-                                        None => None,
-                                        // Air is already the section's default palette entry.
-                                        Some(state) if state == air => continue,
-                                        Some(state) => Some(state),
-                                    }
-                                }
-                                // Aquifers disabled by the settings: solid below the surface,
-                                // the dimension's fluid up to sea level, air above.
-                                None => {
-                                    if density > 0.0 {
-                                        None
-                                    } else if y <= settings.sea_level {
-                                        Some(settings.default_fluid.clone())
-                                    } else {
-                                        continue;
-                                    }
-                                }
-                            }
+                            )
                         }
+                    } else {
+                        router.sample_in_chunk(
+                            caches,
+                            RouterSlot::FinalDensity,
+                            block_x,
+                            y,
+                            block_z,
+                        )
                     };
-                    let slot = local_index(local_x, local_y as usize, local_z);
-                    match block {
-                        // `None` is the default block, the common case.
-                        None => {
-                            let index = match default_block_index {
-                                Some(index) => index,
-                                None => {
-                                    let index = section
-                                        .block_states
-                                        .index_of_or_insert(settings.default_block.clone());
-                                    default_block_index = Some(index);
-                                    index
-                                }
-                            };
-                            section.block_states.set_index(slot, index);
+                    if let Some(kind) = classify(
+                        aquifer.as_deref_mut(),
+                        sea_level,
+                        block_x,
+                        y,
+                        block_z,
+                        density,
+                    ) {
+                        if !skip[kind] {
+                            let index = intern(&mut section, &mut palette_index, kind);
+                            section.block_states.set_index(row_index + local_x, index);
                         }
-                        Some(state) => section.block_states.set(slot, state),
                     }
                 }
             }
@@ -249,6 +435,49 @@ pub fn fill_chunk_culling(
     chunk
 }
 
+/// Fill kinds besides air: the default block, the dimension's fluid, and lava.
+const DEFAULT: usize = 0;
+const SEA: usize = 1;
+const LAVA: usize = 2;
+
+/// What a position holds given its density: `None` for nothing to write (air, the section's
+/// palette default), else one of [`DEFAULT`], [`SEA`], [`LAVA`].
+///
+/// The aquifer decides what a non-solid position holds -- air, water or lava, at a level that
+/// varies per underground body. Vanilla runs exactly this as the first filler in its noise
+/// fill. A solid density is answered here: `compute_kind` returns `None` for `density > 0`
+/// before touching any state, and ~3 in 4 calls were that.
+#[inline(always)]
+fn classify(
+    aquifer: Option<&mut crate::aquifer::Aquifer<'_>>,
+    sea_level: i32,
+    block_x: i32,
+    y: i32,
+    block_z: i32,
+    density: f64,
+) -> Option<usize> {
+    match aquifer {
+        Some(_) if density > 0.0 => Some(DEFAULT),
+        Some(aquifer) => match aquifer.compute_kind(block_x, y, block_z, density) {
+            None => Some(DEFAULT),
+            Some(crate::aquifer::FluidKind::Air) => None,
+            Some(crate::aquifer::FluidKind::Sea) => Some(SEA),
+            Some(crate::aquifer::FluidKind::Lava) => Some(LAVA),
+        },
+        // Aquifers disabled by the settings: the dimension's fluid below sea level, air from it
+        // up (`FluidStatus.at` is `y < fluidLevel`).
+        None => {
+            if density > 0.0 {
+                Some(DEFAULT)
+            } else if y < sea_level {
+                Some(SEA)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// The height a structure would sit at in the column `(x, z)`, as vanilla's
 /// `ChunkGenerator#getBaseHeight`.
 ///
@@ -263,16 +492,15 @@ pub fn base_height(
     router: &NoiseRouterEvaluator,
     heightmap_type: HeightmapType,
 ) -> i32 {
-    let caches = router.chunk_caches(x.div_euclid(16), z.div_euclid(16));
+    let caches = router.column_caches(x, z);
     base_height_in(x, z, settings, router, &caches, heightmap_type)
 }
 
 /// [`base_height`] against caches the caller already holds.
 ///
-/// Building a `ChunkCaches` means evaluating every `interpolated` node over the chunk's corner
-/// grid, so a caller asking about many columns of one chunk -- which is exactly what Bukkit does
-/// during structure placement, 256 columns at a time -- must build it once and pass it here.
-/// `caches` must belong to `(x, z)`'s own chunk: cell lookups are relative to its origin and
+/// Building a `ChunkCaches` means evaluating every `interpolated` node over its corner grid, so
+/// a caller asking about many columns close together should build it once and pass it here.
+/// `caches` must cover `(x, z)`, a chunk's or `column_caches`: cell lookups are relative to its origin and
 /// clamp to the grid, so caches from another chunk do not fail, they quietly return the wrong
 /// column's terrain.
 pub fn base_height_in(
@@ -285,11 +513,10 @@ pub fn base_height_in(
 ) -> i32 {
     let min_y = settings.noise.min_y;
     let height = settings.noise.height;
-    let cell_height = (settings.noise.size_vertical * 4).max(1);
     let top_y = min_y + height;
 
     let is_solid = |density: f64| density > 0.0;
-    let is_fluid = |y: i32| y <= settings.sea_level;
+    let is_fluid = |y: i32| y < settings.sea_level;
 
     let stops = |y: i32, density: f64| -> bool {
         match heightmap_type {
@@ -303,23 +530,57 @@ pub fn base_height_in(
         }
     };
 
-    let mut coarse_y = top_y - cell_height;
-    while coarse_y >= min_y {
-        let density = router.sample_in_chunk(caches, RouterSlot::FinalDensity, x, coarse_y, z);
-        if stops(coarse_y, density) {
-            let scan_top = (coarse_y + cell_height).min(top_y);
-            for y in (coarse_y..scan_top).rev() {
-                let d = router.sample_in_chunk(caches, RouterSlot::FinalDensity, x, y, z);
-                if stops(y, d) {
-                    return y + 1;
-                }
-            }
-            return coarse_y + 1;
+    // Every block, as vanilla does: one sample per cell steps over ledges thinner than a cell.
+    for y in (min_y..top_y).rev() {
+        // Below the sea only solid ground or fluid ends the search, and fluid always does.
+        if stops(y, f64::MIN) {
+            return y + 1;
         }
-        coarse_y -= cell_height;
+        let density = router.sample_in_chunk(caches, RouterSlot::FinalDensity, x, y, z);
+        if stops(y, density) {
+            return y + 1;
+        }
     }
 
     min_y
+}
+
+/// Adds sections above the generated terrain until `chunk` is `height` blocks tall, for a level
+/// taller than its generator (the nether: 256 over 128). They hold air and the biomes vanilla
+/// gives them, and the heightmaps are redone at the new height.
+pub(crate) fn extend_to_height(
+    chunk: &mut ChunkData,
+    height: i32,
+    settings: &NoiseGeneratorSettings,
+    router: &NoiseRouterEvaluator,
+    biomes: Option<&oxide_biome::BiomeSearchTree>,
+) {
+    if height <= chunk.height {
+        return;
+    }
+    let air = BlockState::new(ResourceLocation::minecraft("air"));
+    let caches = router.chunk_caches(chunk.pos.x, chunk.pos.z);
+    for i in chunk.sections.len() as i32..height / 16 {
+        let section_y = chunk.min_y / 16 + i;
+        let mut section = ChunkSection::new(
+            section_y as i8,
+            air.clone(),
+            ResourceLocation::minecraft("plains"),
+        );
+        if let Some(tree) = biomes {
+            fill_biomes(
+                &mut section,
+                chunk.pos,
+                section_y * 16,
+                router,
+                &caches,
+                tree,
+            );
+        }
+        chunk.sections.push(section);
+    }
+    chunk.height = height;
+    chunk.heightmaps = compute_heightmaps(chunk, settings);
 }
 
 /// Heightmaps vanilla calculates immediately after noise fill: `OCEAN_FLOOR_WG` and
@@ -335,40 +596,62 @@ pub(crate) fn compute_heightmaps(
 
     let default_fluid = &settings.default_fluid;
 
+    // Each section's palette classified once -- a handful of entries -- so the column scan
+    // below reads a palette index and a table byte per block instead of comparing strings.
+    const AIR: u8 = 0;
+    const FLUID: u8 = 1;
+    const SOLID: u8 = 2;
+    let classes: Vec<Vec<u8>> = chunk
+        .sections
+        .iter()
+        .map(|section| {
+            section
+                .block_states
+                .palette()
+                .iter()
+                .map(|state| {
+                    if state.name.namespace() == "minecraft"
+                        && matches!(state.name.path(), "air" | "cave_air")
+                    {
+                        AIR
+                    } else if state == default_fluid {
+                        FLUID
+                    } else {
+                        SOLID
+                    }
+                })
+                .collect()
+        })
+        .collect();
+
     for local_z in 0..16usize {
         for local_x in 0..16usize {
-            let mut found_ocean_floor = false;
             let mut found_world_surface = false;
 
-            for section_index in (0..chunk.section_count()).rev() {
+            'column: for section_index in (0..chunk.section_count()).rev() {
                 let section = &chunk.sections[section_index];
+                let class = &classes[section_index];
+                // A section holding only air cannot end either scan.
+                if class.len() == 1 && class[0] == AIR {
+                    continue;
+                }
+                let indices = section.block_states.indices();
                 let section_base_y = min_y + (section_index as i32 * 16);
 
                 for local_y in (0..16usize).rev() {
                     let y = section_base_y + local_y as i32;
-                    let slot = local_index(local_x, local_y, local_z);
-                    let state = section.block_states.get(slot);
-
-                    let is_air = state.name.namespace() == "minecraft" && state.name.path() == "air";
-                    let is_fluid = state == default_fluid;
-
-                    if !is_air && !found_world_surface {
+                    let kind = class[indices[local_index(local_x, local_y, local_z)] as usize];
+                    if kind == AIR {
+                        continue;
+                    }
+                    if !found_world_surface {
                         world_surface.set(local_x, local_z, y - min_y + 1);
                         found_world_surface = true;
                     }
-
-                    if !is_air && !is_fluid && !found_ocean_floor {
+                    if kind == SOLID {
                         ocean_floor.set(local_x, local_z, y - min_y + 1);
-                        found_ocean_floor = true;
+                        break 'column;
                     }
-
-                    if found_ocean_floor && found_world_surface {
-                        break;
-                    }
-                }
-
-                if found_ocean_floor && found_world_surface {
-                    break;
                 }
             }
         }
@@ -455,6 +738,23 @@ mod tests {
     }
 
     #[test]
+    fn a_taller_level_gets_air_above_the_terrain() {
+        let settings = settings(DensityFunction::Constant(1.0));
+        let router =
+            NoiseRouterEvaluator::new(1, &settings, &Registry::default(), &Registry::default());
+        let mut chunk = fill_chunk(ChunkPos::new(0, 0), &settings, &router, None);
+        let (sections, top) = (chunk.sections.len(), chunk.height);
+        extend_to_height(&mut chunk, top + 64, &settings, &router, None);
+        assert_eq!(chunk.sections.len(), sections + 4);
+        let air = BlockState::new(ResourceLocation::minecraft("air"));
+        assert_eq!(*chunk.sections[sections].block_states.get(0), air);
+        assert_eq!(
+            chunk.heightmaps[&HeightmapType::WorldSurface].get(3, 9),
+            top
+        );
+    }
+
+    #[test]
     fn base_height_agrees_with_the_filled_chunk_heightmap() {
         let df = DensityFunction::Object(Box::new(
             oxide_datapack::DensityFunctionObject::YClampedGradient {
@@ -496,7 +796,8 @@ mod tests {
         );
         assert_eq!(
             base_height(0, 0, &settings, &router, HeightmapType::WorldSurface),
-            settings.sea_level + 1
+            // Fluid fills strictly below sea level, so its top block is one under it.
+            settings.sea_level
         );
     }
 

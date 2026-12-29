@@ -1,17 +1,22 @@
 package dev.oxide.plugin.vertex;
 
 import dev.oxide.plugin.ffi.OxideNative;
+import dev.oxide.plugin.generator.GeneratedChunk;
 import dev.oxide.plugin.generator.GeneratorService;
+import dev.oxide.plugin.generator.PaletteNames;
+import dev.oxide.plugin.share.ShareServer;
+import dev.oxide.plugin.watch.Activity;
 import dev.vertex.engine.api.ChunkGenerationHook;
 import dev.vertex.engine.api.ChunkRequest;
 import dev.vertex.engine.api.ChunkTarget;
 import dev.vertex.engine.api.HookResult;
 
-import java.lang.foreign.Arena;
-import java.lang.foreign.MemorySegment;
-import java.lang.foreign.ValueLayout;
 import java.util.Map;
+import java.util.OptionalInt;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -36,58 +41,165 @@ final class OxideChunkHook implements ChunkGenerationHook {
      * avoids taking its lock on every chunk.
      */
     private final Map<String, OxideNative.Handle> handles = new ConcurrentHashMap<>();
+    private final PaletteNames names = new PaletteNames();
     private final AtomicLong failures = new AtomicLong();
+    /** Dimensions that would not open. Trying again would parse the datapack for every chunk. */
+    private final Set<String> refused = ConcurrentHashMap.newKeySet();
+    /** Cleared the first time the engine turns out to predate {@code ChunkTarget.setSections}. */
+    private volatile boolean engineTakesSections = true;
 
-    OxideChunkHook(GeneratorService service, System.Logger logger) {
+    /** Machines lending their CPU, or {@code null} when that is off. */
+    private final ShareServer share;
+    /** Chunks being generated here at the moment. */
+    private final AtomicInteger running = new AtomicInteger();
+
+    OxideChunkHook(GeneratorService service, System.Logger logger, ShareServer share) {
         this.service = service;
+        this.share = share;
         this.logger = logger;
     }
 
     @Override
     public HookResult generate(ChunkRequest request, ChunkTarget target) {
-        OxideNative.Handle handle;
-        try {
-            handle = handleFor(request);
-        } catch (RuntimeException e) {
-            report("could not open the oxide generator for " + request.dimensionId()
-                    + " seed " + request.seed(), e);
+        OxideNative.Handle handle = usableHandle(request, target);
+        if (handle == null) {
+            Activity.call(Activity.Call.FALLBACK, System.nanoTime(), request.dimensionId(), request.chunkX(), request.chunkZ());
             return HookResult.fallback(HookResult.FallbackReason.MODULE_ERROR);
         }
+        try {
+            apply(generateHere(handle, request), request, target);
+        } catch (RuntimeException e) {
+            Activity.call(Activity.Call.FALLBACK, System.nanoTime(), request.dimensionId(), request.chunkX(), request.chunkZ());
+            report("generation failed for chunk " + request.chunkX() + ", " + request.chunkZ(), e);
+            return HookResult.fallback(HookResult.FallbackReason.MODULE_ERROR);
+        }
+        return HookResult.success();
+    }
 
+    /** Offers the chunk to a helper machine; {@code null} when it is better generated here. */
+    @Override
+    public CompletableFuture<HookResult> generateAsync(ChunkRequest request, ChunkTarget target) {
+        if (share == null) {
+            return null;
+        }
+        // First, so that helpers only hear of dimensions there is a generator for.
+        OxideNative.Handle handle = usableHandle(request, target);
+        if (handle == null || !share.wants(request.dimensionId(), request.seed())) {
+            return null;
+        }
+        CompletableFuture<GeneratedChunk> chunk = share.offer(request.dimensionId(), request.seed(),
+                request.chunkX(), request.chunkZ(), running.get(),
+                () -> generateHere(handle, request));
+        return chunk == null ? null : chunk.thenApply(done -> {
+            apply(done, request, target);
+            return HookResult.success();
+        });
+    }
+
+    /** Structures are placed by this, so it has to describe the terrain Oxide will generate. */
+    @Override
+    public OptionalInt baseHeight(String dimensionId, long seed, int x, int z, boolean solidOnly) {
+        OxideNative.Handle handle = handles.get(dimensionId + "@" + seed);
+        if (handle == null) {
+            if (refused.contains(dimensionId + "@" + seed)) {
+                return OptionalInt.empty();
+            }
+            handle = openOrRefuse(new ChunkRequest(dimensionId, seed, x >> 4, z >> 4));
+            if (handle == null) {
+                return OptionalInt.empty();
+            }
+        }
+        // Bukkit's HeightMap ordinals: OCEAN_FLOOR_WG and WORLD_SURFACE_WG.
+        long began = System.nanoTime();
+        int height = handle.baseHeight(x, z, solidOnly ? 3 : 5);
+        Activity.call(Activity.Call.HEIGHT, began, dimensionId, x >> 4, z >> 4);
+        return OptionalInt.of(height);
+    }
+
+    private GeneratedChunk generateHere(OxideNative.Handle handle, ChunkRequest request) {
+        running.incrementAndGet();
+        long began = System.nanoTime();
+        try {
+            GeneratedChunk chunk = GeneratedChunk.generate(handle, names, request.chunkX(), request.chunkZ(), service.nativeDecoration());
+            Activity.call(Activity.Call.GENERATE, began, request.dimensionId(), request.chunkX(), request.chunkZ());
+            return chunk;
+        } finally {
+            running.decrementAndGet();
+        }
+    }
+
+    /** The generator for a request, or {@code null} if this dimension has to stay with vanilla. */
+    private OxideNative.Handle usableHandle(ChunkRequest request, ChunkTarget target) {
+        String key = request.dimensionId() + "@" + request.seed();
+        if (refused.contains(key)) {
+            return null;
+        }
+        OxideNative.Handle handle = openOrRefuse(request);
         // A dimension whose height the engine reports differently from what the datapack says
         // would silently write terrain at the wrong Y. Refuse it instead.
-        if (handle.minY() != target.minY() || handle.height() != target.height()) {
+        if (handle != null && (handle.minY() != target.minY() || handle.height() != target.height())) {
             report("dimension shape mismatch for " + request.dimensionId()
                     + ": generator is " + handle.height() + " blocks from y=" + handle.minY()
                     + ", the level is " + target.height() + " from y=" + target.minY(), null);
-            return HookResult.fallback(HookResult.FallbackReason.MODULE_ERROR);
+            refused.add(key);
+            return null;
         }
+        return handle;
+    }
 
-        int height = handle.height();
-        int blockCount = 256 * height;
-        int biomeCount = 64 * (height / 16);
+    private OxideNative.Handle openOrRefuse(ChunkRequest request) {
+        try {
+            return handleFor(request);
+        } catch (RuntimeException e) {
+            refused.add(request.dimensionId() + "@" + request.seed());
+            report("could not open the oxide generator for " + request.dimensionId()
+                    + " seed " + request.seed(), e);
+            return null;
+        }
+    }
 
-        short[] blockIndices;
-        short[] biomeIndices;
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment blocks = arena.allocate((long) blockCount * Short.BYTES);
-            MemorySegment biomes = arena.allocate((long) biomeCount * Short.BYTES);
+    private void apply(GeneratedChunk chunk, ChunkRequest request, ChunkTarget target) {
+        long began = System.nanoTime();
+        boolean written = false;
+        if (engineTakesSections) {
             try {
-                handle.generateChunk(request.chunkX(), request.chunkZ(), blocks, biomes);
-            } catch (RuntimeException e) {
-                report("generation failed for chunk " + request.chunkX() + ", " + request.chunkZ(), e);
-                return HookResult.fallback(HookResult.FallbackReason.MODULE_ERROR);
+                target.setSections(chunk.blockNames(), chunk.palettes(), chunk.packed(), chunk.raw());
+                written = true;
+            } catch (NoSuchMethodError | AbstractMethodError e) {
+                engineTakesSections = false;
+                logger.log(System.Logger.Level.WARNING, "the Vertex Engine predates setSections; "
+                        + "writing blocks one at a time");
             }
-            blockIndices = blocks.toArray(ValueLayout.JAVA_SHORT);
-            biomeIndices = biomes.toArray(ValueLayout.JAVA_SHORT);
         }
+        if (!written) {
+            target.setBlocks(chunk.blockNames(), chunk.unpack());
+        }
+        target.setBiomes(chunk.biomeNames(), chunk.biomes());
+        applyExtras(chunk.extras(), target);
+        Activity.call(Activity.Call.APPLY, began, request.dimensionId(), request.chunkX(), request.chunkZ());
+    }
 
-        // Read the palettes after generating, not before: the Rust side interns block states as
-        // it meets them, so a palette snapshot taken first can be short of what the indices
-        // above refer to.
-        target.setBlocks(blockPalette(handle), blockIndices);
-        target.setBiomes(biomePalette(handle), biomeIndices);
-        return HookResult.success();
+    /**
+     * Hands over what decoration left besides blocks; see {@code oxide_take_chunk_extras} for the
+     * line format.
+     */
+    private static void applyExtras(String extras, ChunkTarget target) {
+        for (String line : extras.split("\n")) {
+            if (line.isEmpty()) {
+                continue;
+            }
+            String[] f = line.split(" ", 5);
+            int x = Integer.parseInt(f[1]);
+            int y = Integer.parseInt(f[2]);
+            int z = Integer.parseInt(f[3]);
+            switch (f[0]) {
+                case "be" -> target.addBlockEntity(f[4]);
+                case "ft" -> target.scheduleFluidTick(x, y, z, f[4]);
+                case "bt" -> target.scheduleBlockTick(x, y, z, f[4]);
+                case "pp" -> target.markForPostProcessing(x, y, z);
+                default -> throw new IllegalStateException("unknown chunk extra: " + line);
+            }
+        }
     }
 
     private OxideNative.Handle handleFor(ChunkRequest request) {
@@ -96,24 +208,12 @@ final class OxideChunkHook implements ChunkGenerationHook {
             logger.log(System.Logger.Level.INFO, "opening the oxide generator for "
                     + request.dimensionId() + " with seed " + request.seed()
                     + " (parsing datapack, building noise router)");
-            return service.openHandle(request.seed(), request.dimensionId());
+            long began = System.nanoTime();
+            OxideNative.Handle handle = service.openHandle(request.seed(), request.dimensionId());
+            Activity.event("INFO", "opened " + request.dimensionId() + ", seed " + request.seed() + ", in "
+                    + (System.nanoTime() - began) / 1_000_000 + " ms");
+            return handle;
         });
-    }
-
-    private static String[] blockPalette(OxideNative.Handle handle) {
-        String[] palette = new String[handle.blockPaletteSize()];
-        for (int i = 0; i < palette.length; i++) {
-            palette[i] = handle.blockPaletteName(i);
-        }
-        return palette;
-    }
-
-    private static String[] biomePalette(OxideNative.Handle handle) {
-        String[] palette = new String[handle.biomePaletteSize()];
-        for (int i = 0; i < palette.length; i++) {
-            palette[i] = handle.biomePaletteName(i);
-        }
-        return palette;
     }
 
     /**
@@ -122,6 +222,9 @@ final class OxideChunkHook implements ChunkGenerationHook {
      */
     private void report(String message, Throwable cause) {
         long count = failures.incrementAndGet();
+        if (count <= 20 || count % 100 == 0) {
+            Activity.event("ERROR", message + (cause == null ? "" : ": " + cause.getMessage()));
+        }
         if (count == 1 || count % 100 == 0) {
             logger.log(System.Logger.Level.ERROR,
                     message + " (failure #" + count + "); this chunk falls back to vanilla", cause);
