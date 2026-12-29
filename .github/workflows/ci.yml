@@ -7,6 +7,10 @@ on:
 jobs:
   rust:
     runs-on: ubuntu-latest
+    env:
+      # Runners differ. Built for the native CPU, a cached build script or macro can hit an
+      # instruction the next runner does not have.
+      RUSTFLAGS: -C target-cpu=x86-64-v3
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
