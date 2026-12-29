@@ -149,7 +149,7 @@ impl Layer<'_> {
             LightSection::Uniform(level) => *s = LightSection::Cells(Box::new([level; CELLS])),
             LightSection::Nibbles(nibbles) => {
                 let mut cells = Box::new([0; CELLS]);
-                for (pair, byte) in cells.chunks_exact_mut(2).zip(nibbles) {
+                for (pair, byte) in cells.as_chunks_mut::<2>().0.iter_mut().zip(nibbles) {
                     pair[0] = byte & 15;
                     pair[1] = byte >> 4;
                 }

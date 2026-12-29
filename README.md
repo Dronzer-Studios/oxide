@@ -142,12 +142,12 @@ through Java's foreign function interface.
 
 ## Building
 
-You need Rust, JDK 25 and access to the
+You need Rust, JDK 25, Gradle 9 and access to the
 [Vertex Engine API](https://github.com/Dronzer-Studios/vertex-engine#writing-a-module).
 
 ```bash
 cargo build --release -p oxide-ffi
-./gradlew -p plugin build
+gradle -p plugin build
 ```
 
 The jar appears in `plugin/build/libs/`. `cargo test` runs the tests. To compare against a world made by
