@@ -117,6 +117,7 @@ class ShareServerTest {
             link.send(Protocol.NAMES, names.toByteArray(), false);
         }
         link.send(Protocol.READY, new byte[0], false);
+        Terrain terrain = new Terrain();
         Thread helper = new Thread(() -> {
             try {
                 for (int asked = 0; ; ) {
@@ -131,9 +132,9 @@ class ShareServerTest {
                     int x = body.getInt();
                     int z = body.getInt();
                     switch (manner) {
-                        case GOOD -> link.send(Protocol.CHUNK, Protocol.encode(id, chunk(x, z)), false);
-                        case WRONG -> link.send(Protocol.CHUNK, Protocol.encode(id, chunk(x, z + 1)), false);
-                        case BROKEN -> link.send(Protocol.CHUNK, Arrays.copyOf(Protocol.encode(id, chunk(x, z)), 900), false);
+                        case GOOD -> link.send(Protocol.CHUNK, Protocol.encode(terrain, id, chunk(x, z)), false);
+                        case WRONG -> link.send(Protocol.CHUNK, Protocol.encode(terrain, id, chunk(x, z + 1)), false);
+                        case BROKEN -> link.send(Protocol.CHUNK, Arrays.copyOf(Protocol.encode(terrain, id, chunk(x, z)), 18), false);
                         case SAYS_FAILED -> {
                             ByteArrayOutputStream out = new ByteArrayOutputStream();
                             Protocol.putInt(out, id);

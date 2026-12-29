@@ -109,9 +109,9 @@ class LinkTest {
     @Test
     void aChunkSurvivesTheTripAndIsComparedByName() {
         GeneratedChunk chunk = chunk(new String[] {"air", "stone", "dirt"}, 1, 2);
-        ByteBuffer in = ByteBuffer.wrap(Protocol.encode(42, chunk));
+        ByteBuffer in = ByteBuffer.wrap(Protocol.encode(new Terrain(), 42, chunk));
         assertEquals(42, in.getInt());
-        GeneratedChunk back = Protocol.decode(in, chunk.blockNames(), chunk.biomeNames());
+        GeneratedChunk back = Protocol.decode(Protocol.unpack(new Terrain(), in), chunk.blockNames(), chunk.biomeNames());
         assertFalse(in.hasRemaining());
         assertTrue(chunk.sameAs(back));
         assertTrue(chunk.sameAs(chunk(new String[] {"stone", "dirt"}, 0, 1)));
@@ -119,12 +119,45 @@ class LinkTest {
     }
 
     @Test
+    void chunksPackedInARowComeBackAsTheyWere() {
+        java.util.Random random = new java.util.Random(4);
+        Terrain out = new Terrain();
+        Terrain in = new Terrain();
+        String[] names = new String[5000];
+        java.util.Arrays.setAll(names, i -> "block" + i);
+        for (int round = 0; round < 40; round++) {
+            // From one block to more than a section's palette holds, in runs from long to none.
+            int kinds = new int[] {1, 2, 17, 200, 5000}[round % 5];
+            int run = new int[] {4096, 50, 1}[round % 3];
+            short[] blocks = new short[24 * GeneratedChunk.SECTION_BLOCKS];
+            for (int i = 0; i < blocks.length; ) {
+                int to = Math.min(blocks.length, i + 1 + random.nextInt(run));
+                java.util.Arrays.fill(blocks, i, to, (short) random.nextInt(kinds));
+                i = to;
+            }
+            short[] biomes = new short[24 * GeneratedChunk.SECTION_BIOMES];
+            for (int i = 0; i < biomes.length; i++) {
+                biomes[i] = (short) random.nextInt(60);
+            }
+            GeneratedChunk chunk = GeneratedChunk.pack(names, blocks, names, biomes, "extras " + round);
+            assertArrayEquals(blocks, chunk.unpack());
+            ByteBuffer body = ByteBuffer.wrap(Protocol.encode(out, round, chunk));
+            assertEquals(round, body.getInt());
+            GeneratedChunk back = Protocol.decode(Protocol.unpack(in, body), names, names);
+            assertFalse(body.hasRemaining());
+            assertArrayEquals(blocks, back.unpack());
+            assertArrayEquals(biomes, back.biomes());
+            assertEquals(chunk.extras(), back.extras());
+        }
+    }
+
+    @Test
     void anIndexPastTheNamesIsRefused() {
         GeneratedChunk chunk = chunk(new String[] {"air", "stone", "dirt"}, 1, 2);
-        ByteBuffer in = ByteBuffer.wrap(Protocol.encode(1, chunk));
+        ByteBuffer in = ByteBuffer.wrap(Protocol.encode(new Terrain(), 1, chunk));
         in.getInt();
         assertThrows(IllegalArgumentException.class,
-                () -> Protocol.decode(in, new String[] {"air", "stone"}, chunk.biomeNames()));
+                () -> Protocol.decode(Protocol.unpack(new Terrain(), in), new String[] {"air", "stone"}, chunk.biomeNames()));
     }
 
     @Test

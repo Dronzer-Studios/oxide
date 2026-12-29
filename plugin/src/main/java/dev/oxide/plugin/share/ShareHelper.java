@@ -39,7 +39,7 @@ import java.util.concurrent.TimeUnit;
  */
 public final class ShareHelper {
 
-    private static final int DEFAULT_LINKS = 4;
+    private static final int DEFAULT_LINKS = 12;
 
     private final InetSocketAddress server;
     private final byte[] key;
@@ -173,10 +173,10 @@ public final class ShareHelper {
     private record Dimension(int index, String name, long seed) {
     }
 
-    /** {@code waited}: how long the request stood before a thread took it up. */
-    private record Outgoing(int type, byte[] body, int dimension, GeneratedChunk chunk, long waited, long ready) {
+    /** A chunk has no body yet: what packs it learns from the ones before. {@code waited}: how long the request stood before a thread took it up. */
+    private record Outgoing(int type, int id, byte[] body, int dimension, GeneratedChunk chunk, long waited, long ready) {
         Outgoing(int type, byte[] body, int dimension, GeneratedChunk chunk) {
-            this(type, body, dimension, chunk, 0, System.nanoTime());
+            this(type, 0, body, dimension, chunk, 0, System.nanoTime());
         }
     }
 
@@ -267,7 +267,7 @@ public final class ShareHelper {
         try {
             OxideNative.Handle handle = service.openHandle(dimension.seed(), dimension.name());
             GeneratedChunk chunk = GeneratedChunk.generate(handle, names, x, z, decorated);
-            return new Outgoing(Protocol.CHUNK, Protocol.encode(id, chunk), dimension.index(), chunk, waited, System.nanoTime());
+            return new Outgoing(Protocol.CHUNK, id, null, dimension.index(), chunk, waited, System.nanoTime());
         } catch (RuntimeException e) {
             log("could not generate chunk " + x + ", " + z + ": " + e.getMessage());
             ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -279,6 +279,7 @@ public final class ShareHelper {
 
     /** The only sender, so names always go ahead of the first chunk that uses them. */
     private static void write(Link link, BlockingQueue<Outgoing> outbox) {
+        Terrain terrain = new Terrain();
         Map<Integer, Integer> blocksSent = new ConcurrentHashMap<>();
         Map<Integer, Integer> biomesSent = new ConcurrentHashMap<>();
         try {
@@ -287,13 +288,15 @@ public final class ShareHelper {
                 if (next.type() == 0) {
                     return;
                 }
+                byte[] body = next.body();
                 if (next.chunk() != null) {
                     names(link, blocksSent, next.dimension(), 0, next.chunk().blockNames());
                     names(link, biomesSent, next.dimension(), 1, next.chunk().biomeNames());
                     long waited = next.waited() + System.nanoTime() - next.ready();
-                    ByteBuffer.wrap(next.body()).putInt(Protocol.WAIT_AT, (int) Math.min(Integer.MAX_VALUE, waited / 1000));
+                    body = Protocol.encode(terrain, next.id(), next.chunk());
+                    ByteBuffer.wrap(body).putInt(Protocol.WAIT_AT, (int) Math.min(Integer.MAX_VALUE, waited / 1000));
                 }
-                link.send(next.type(), next.body(), !outbox.isEmpty());
+                link.send(next.type(), body, !outbox.isEmpty());
             }
         } catch (IOException e) {
             link.close();

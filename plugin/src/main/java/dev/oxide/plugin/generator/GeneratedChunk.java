@@ -87,6 +87,63 @@ public record GeneratedChunk(String[] blockNames, short[][] palettes, long[][] p
                 names.biomes(handle), biomes.toArray(ValueLayout.JAVA_SHORT), extras);
     }
 
+    /** The reverse of {@link #unpack}. */
+    public static GeneratedChunk pack(String[] blockNames, short[] blocks, String[] biomeNames, short[] biomes,
+                                      String extras) {
+        int sections = blocks.length / SECTION_BLOCKS;
+        short[][] palettes = new short[sections][];
+        long[][] packed = new long[sections][];
+        short[][] raw = new short[sections][];
+        int[] entries = new int[blockNames.length]; // One more than the block's place in this section's palette.
+        short[] palette = new short[MAX_LOCAL_PALETTE];
+        byte[] local = new byte[SECTION_BLOCKS];
+        for (int s = 0; s < sections; s++) {
+            int base = s * SECTION_BLOCKS;
+            int n = 0;
+            int previous = -1;
+            int entry = 0;
+            boolean fits = true;
+            for (int i = 0; i < SECTION_BLOCKS; i++) {
+                int block = blocks[base + i] & 0xFFFF;
+                if (block != previous) {
+                    previous = block;
+                    entry = entries[block] - 1;
+                    if (entry < 0) {
+                        if (n == MAX_LOCAL_PALETTE) {
+                            fits = false;
+                            break;
+                        }
+                        entry = n++;
+                        palette[entry] = (short) block;
+                        entries[block] = n;
+                    }
+                }
+                local[i] = (byte) entry;
+            }
+            for (int i = 0; i < n; i++) {
+                entries[palette[i] & 0xFFFF] = 0;
+            }
+            if (!fits) {
+                raw[s] = Arrays.copyOfRange(blocks, base, base + SECTION_BLOCKS);
+                continue;
+            }
+            palettes[s] = Arrays.copyOf(palette, n);
+            packed[s] = new long[packedLongs(n)];
+            if (n > 1) {
+                int bits = bits(n);
+                int perLong = 64 / bits;
+                for (int i = 0, word = 0; i < SECTION_BLOCKS; word++) {
+                    long value = 0;
+                    for (int k = 0; k < perLong && i < SECTION_BLOCKS; k++, i++) {
+                        value |= (long) (local[i] & 0xFF) << k * bits;
+                    }
+                    packed[s][word] = value;
+                }
+            }
+        }
+        return new GeneratedChunk(blockNames, palettes, packed, raw, biomeNames, biomes, extras);
+    }
+
     /** Longs vanilla's bit storage needs for a block section with an {@code n}-entry palette. */
     public static int packedLongs(int n) {
         if (n == 1) {

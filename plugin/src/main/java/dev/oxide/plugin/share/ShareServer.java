@@ -440,6 +440,7 @@ public final class ShareServer {
         private int failures;
         /** Chunks it may have at once. */
         volatile int window;
+        private final Terrain terrain = new Terrain();
         /** Why it left; the first reason counts, the rest follow from it. */
         private String reason;
         /** Since the last {@link #steer}, guarded by this: chunks, their time in the helper's queues, the least any took without that, late ones. */
@@ -516,11 +517,20 @@ public final class ShareServer {
         }
 
         private void receive(ByteBuffer body) {
-            Pending chunk = pending.remove(body.getInt());
+            int id = body.getInt();
+            Protocol.Unpacked unpacked;
+            try {
+                unpacked = Protocol.unpack(terrain, body); // Even a late one: the next one builds on it.
+            } catch (RuntimeException e) {
+                because("it sent a broken chunk: " + e);
+                link.close(); // Which has all that is pending generated here.
+                return;
+            }
+            Pending chunk = pending.remove(id);
             if (chunk == null) {
                 return; // Late, and already generated here.
             }
-            int waited = body.getInt(body.position());
+            int waited = unpacked.waited();
             int dimension = dimensions.getOrDefault(chunk.dimension, -1);
             String[] blocks = blockNames.getOrDefault(dimension, new String[0]);
             String[] biomes = biomeNames.getOrDefault(dimension, new String[0]);
@@ -539,7 +549,7 @@ public final class ShareServer {
                     return;
                 }
                 try {
-                    GeneratedChunk made = Protocol.decode(body, blocks, biomes);
+                    GeneratedChunk made = Protocol.decode(unpacked, blocks, biomes);
                     if (check) {
                         long began = System.nanoTime();
                         GeneratedChunk own = chunk.local.get();

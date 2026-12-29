@@ -48,7 +48,7 @@ final class Protocol {
     /** Server: why the helper may not join. */
     static final int REFUSED = 11;
 
-    private static final int RAW = 0;
+    private static final int MAX_SECTIONS = 256;
 
     private Protocol() {
     }
@@ -83,76 +83,52 @@ final class Protocol {
     /** Where in a {@link #CHUNK} the time in queues goes, which is only known as it is sent. */
     static final int WAIT_AT = 4;
 
-    /** Everything but the names, which go ahead in {@link #NAMES} as they first turn up. */
-    static byte[] encode(int id, GeneratedChunk chunk) {
+    /** A chunk as it came, which has to be unpacked in the order chunks were packed in. */
+    record Unpacked(int waited, short[] blocks, short[] biomes, String extras) {
+    }
+
+    /**
+     * Everything but the names, which go ahead in {@link #NAMES} as they first turn up. Chunks
+     * have to be sent in the order they were encoded in.
+     */
+    static byte[] encode(Terrain terrain, int id, GeneratedChunk chunk) {
         byte[] extras = chunk.extras().getBytes(StandardCharsets.UTF_8);
-        int size = 20 + extras.length + chunk.biomes().length * 2;
-        for (int s = 0; s < chunk.palettes().length; s++) {
-            size += 2 + (chunk.raw()[s] != null ? chunk.raw()[s].length * 2
-                    : chunk.palettes()[s].length * 2 + chunk.packed()[s].length * 8);
-        }
-        ByteBuffer out = ByteBuffer.allocate(size);
+        byte[] packed = terrain.pack(chunk.unpack(), chunk.biomes());
+        ByteBuffer out = ByteBuffer.allocate(20 + packed.length + extras.length);
         out.putInt(id).putInt(0).putInt(chunk.palettes().length);
-        for (int s = 0; s < chunk.palettes().length; s++) {
-            if (chunk.raw()[s] != null) {
-                out.putShort((short) RAW);
-                putShorts(out, chunk.raw()[s]);
-            } else {
-                out.putShort((short) chunk.palettes()[s].length);
-                putShorts(out, chunk.palettes()[s]);
-                out.asLongBuffer().put(chunk.packed()[s]);
-                out.position(out.position() + chunk.packed()[s].length * 8);
-            }
-        }
-        out.putInt(chunk.biomes().length);
-        putShorts(out, chunk.biomes());
+        out.putInt(packed.length).put(packed);
         out.putInt(extras.length).put(extras);
         return out.array();
     }
 
-    /** Reads what follows the id. Every index is checked against the names, so a bad chunk throws here. */
-    static GeneratedChunk decode(ByteBuffer in, String[] blockNames, String[] biomeNames) {
-        in.getInt(); // Time in queues.
-        int sections = checked(in, in.getInt(), 2);
-        short[][] palettes = new short[sections][];
-        long[][] packed = new long[sections][];
-        short[][] raw = new short[sections][];
-        for (int s = 0; s < sections; s++) {
-            int n = Short.toUnsignedInt(in.getShort());
-            if (n == RAW) {
-                raw[s] = getShorts(in, GeneratedChunk.SECTION_BLOCKS, blockNames.length);
-                continue;
-            }
-            if (n > 256) {
-                throw new IllegalArgumentException("section palette of " + n);
-            }
-            palettes[s] = getShorts(in, n, blockNames.length);
-            packed[s] = new long[checked(in, GeneratedChunk.packedLongs(n), 8)];
-            in.asLongBuffer().get(packed[s]);
-            in.position(in.position() + packed[s].length * 8);
+    /** The rest of a chunk message after its id. */
+    static Unpacked unpack(Terrain terrain, ByteBuffer in) {
+        int waited = in.getInt();
+        int sections = in.getInt();
+        if (sections < 0 || sections > MAX_SECTIONS) {
+            throw new IllegalArgumentException(sections + " sections");
         }
-        short[] biomes = getShorts(in, in.getInt(), biomeNames.length);
-        if (biomes.length != sections * GeneratedChunk.SECTION_BIOMES) {
-            throw new IllegalArgumentException(biomes.length + " biomes for " + sections + " sections");
-        }
-        return new GeneratedChunk(blockNames, palettes, packed, raw, biomeNames, biomes, getString(in));
+        byte[] packed = new byte[checked(in, in.getInt(), 1)];
+        in.get(packed);
+        short[] blocks = new short[sections * GeneratedChunk.SECTION_BLOCKS];
+        short[] biomes = new short[sections * GeneratedChunk.SECTION_BIOMES];
+        terrain.unpack(packed, blocks, biomes);
+        return new Unpacked(waited, blocks, biomes, getString(in));
     }
 
-    private static void putShorts(ByteBuffer out, short[] values) {
-        out.asShortBuffer().put(values);
-        out.position(out.position() + values.length * 2);
-    }
-
-    private static short[] getShorts(ByteBuffer in, int count, int limit) {
-        short[] values = new short[checked(in, count, 2)];
-        in.asShortBuffer().get(values);
-        in.position(in.position() + count * 2);
-        for (short value : values) {
-            if (Short.toUnsignedInt(value) >= limit) {
-                throw new IllegalArgumentException("unknown name " + Short.toUnsignedInt(value));
+    /** Every index is checked against the names, so a bad chunk throws here. */
+    static GeneratedChunk decode(Unpacked chunk, String[] blockNames, String[] biomeNames) {
+        for (short b : chunk.blocks) {
+            if ((b & 0xFFFF) >= blockNames.length) {
+                throw new IllegalArgumentException("no name for block " + (b & 0xFFFF));
             }
         }
-        return values;
+        for (short b : chunk.biomes) {
+            if ((b & 0xFFFF) >= biomeNames.length) {
+                throw new IllegalArgumentException("no name for biome " + (b & 0xFFFF));
+            }
+        }
+        return GeneratedChunk.pack(blockNames, chunk.blocks, biomeNames, chunk.biomes, chunk.extras);
     }
 
     /** What both sides must have in common: this jar, with the native library inside it. */
