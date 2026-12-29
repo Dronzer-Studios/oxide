@@ -41,7 +41,8 @@ jobs:
       # No Gradle wrapper is committed: generating one requires running Gradle,
       # which this project keeps off the local machine.
       - uses: gradle/actions/setup-gradle@v4
-      - run: gradle build
+      # The engine's API is a snapshot, which the restored Gradle cache would keep for a day.
+      - run: gradle build --refresh-dependencies
         working-directory: plugin
         env:
           GITHUB_ACTOR: ${{ github.actor }}
