@@ -5,7 +5,7 @@
 #
 #   ops/agents/install.sh <your GitHub account email>
 #
-# Needs: ssh hosts oci-v3 (sudo) and s5 (root), and gh logged in with admin on dronzer-tb/oxide.
+# Needs: ssh hosts oci-v3 (sudo) and s5 (root), and gh logged in with admin on Dronzer-Studios/oxide.
 # Safe to run again.
 set -eu
 cd "$(dirname "$0")/../.."
@@ -22,8 +22,8 @@ key="$($ssh oci-v3 sudo -iu agents sh -s "$owner" <ops/agents/setup-agent-user.s
 [ -n "$key" ] || { echo "no public key from oci-v3" >&2; exit 1; }
 
 echo "== github: deploy key (write, this repo only)"
-gh repo deploy-key list -R dronzer-tb/oxide | grep -qF "$(echo "$key" | cut -d' ' -f2 | cut -c1-20)" ||
-    { echo "$key" >/tmp/oxide-agents.pub && gh repo deploy-key add /tmp/oxide-agents.pub -R dronzer-tb/oxide -w -t oxide-agents-oci-v3 && rm /tmp/oxide-agents.pub; }
+gh repo deploy-key list -R Dronzer-Studios/oxide | grep -qF "$(echo "$key" | cut -d' ' -f2 | cut -c1-20)" ||
+    { echo "$key" >/tmp/oxide-agents.pub && gh repo deploy-key add /tmp/oxide-agents.pub -R Dronzer-Studios/oxide -w -t oxide-agents-oci-v3 && rm /tmp/oxide-agents.pub; }
 
 echo "== s5: bench user"
 # ssh joins its arguments into one remote command line, so the key must be quoted for it.
