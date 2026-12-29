@@ -125,7 +125,7 @@ fn matches_the_fixed_point_in_any_order() {
     let table = table();
     let (w, h) = (SIDE * 16, (SECTIONS + 2) * 16);
     for seed in 1..=12u64 {
-        let mut rng = Rng(seed * 0x9E37_79B9_7F4A_7C15);
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let density = [2, 6, 20, 60][seed as usize % 4];
         // Solid-ish worlds, open worlds, and layers with holes in them.
         let mut world = vec![0u16; w * w * h];
