@@ -17,7 +17,7 @@ repositories {
     // The Vertex Engine API is published to GitHub Packages by the vertex-engine repo, and to
     // the local repository by a `publishToMavenLocal` there when working on both at once.
     mavenLocal()
-    maven("https://maven.pkg.github.com/dronzer-tb/vertex-engine") {
+    maven("https://maven.pkg.github.com/Dronzer-Studios/vertex-engine") {
         name = "vertexEngine"
         credentials {
             username = System.getenv("GITHUB_ACTOR") ?: ""

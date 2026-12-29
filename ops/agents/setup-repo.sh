@@ -2,7 +2,7 @@
 # Second `agents` step, after the deploy key exists: clone and make the track worktrees.
 set -eu
 export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=accept-new"
-[ -d ~/oxide/.git ] || git clone -q git@github.com:dronzer-tb/oxide.git ~/oxide
+[ -d ~/oxide/.git ] || git clone -q git@github.com:Dronzer-Studios/oxide.git ~/oxide
 cd ~/oxide
 git fetch -q origin
 for t in noise datapath pipeline; do
